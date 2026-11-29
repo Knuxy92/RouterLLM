@@ -209,7 +209,7 @@ func Default() Settings {
 			MaxIdleConns:          100,
 			MaxIdleConnsPerHost:   10,
 			IdleConnTimeout:       90 * time.Second,
-			ResponseHeaderTimeout: 600 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 		},
 		Server: Server{

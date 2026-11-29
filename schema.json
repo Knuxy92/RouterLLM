@@ -433,9 +433,9 @@
             },
             "response_header_timeout": {
               "type": "string",
-              "description": "How long to wait for upstream response headers. Go duration syntax (e.g. 30s, 5m, 168h).",
+              "description": "How long to wait for upstream response headers. Go duration syntax (e.g. 10s, 30s, 5m). A short cap keeps a silent upstream from holding a request for minutes.",
               "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$",
-              "default": "600s"
+              "default": "10s"
             },
             "tls_handshake_timeout": {
               "type": "string",
