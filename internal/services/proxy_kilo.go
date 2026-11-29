@@ -2,6 +2,7 @@ package services
 
 import (
 	"bufio"
+	"encoding/json"
 	"io"
 	"math"
 	"net/http"
@@ -90,6 +91,20 @@ func kiloFastDelay(attempt int) time.Duration {
 		index = len(kiloFastDelays) - 1
 	}
 	return kiloFastDelays[index]
+}
+
+// isKiloFreeLimitError separates the two 429 shapes the gateway sends:
+// a transient upstream-capacity error (worth re-issuing) and a free-tier
+// quota exhaustion (nothing to retry until the window resets or BYOK is used).
+func isKiloFreeLimitError(body []byte) bool {
+	var doc struct {
+		ErrorType string `json:"error_type"`
+		Message   string `json:"message"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return false
+	}
+	return doc.ErrorType == "rate_limit_exceeded" && strings.Contains(doc.Message, "Free model usage limit")
 }
 
 // replayBody replays bytes already consumed by a peek while delegating Close

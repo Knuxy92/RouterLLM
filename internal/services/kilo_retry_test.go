@@ -328,3 +328,39 @@ func TestForwardKiloNoSleepAfterFinalAttempt(t *testing.T) {
 		t.Fatalf("elapsed = %v, want < 480ms (slept after the final attempt?)", elapsed)
 	}
 }
+
+// Two distinct 429 shapes were observed in the lab. Capacity errors are
+// transient; free-tier quota exhaustion must not be re-issued ten times.
+func TestKiloFreeLimitIsNotRetried(t *testing.T) {
+	shrinkKiloRetry(t)
+	writeKiloAccounts(t, "tok_live")
+
+	const quotaBody = `{"error":"Rate limit exceeded","error_type":"rate_limit_exceeded","message":"Free model usage limit reached. Please try again later, or switch to a paid model or your own API key."}`
+	if !isKiloFreeLimitError([]byte(quotaBody)) {
+		t.Fatal("quota body was not recognised")
+	}
+	if isKiloFreeLimitError([]byte(`{"error":{"message":"Provider returned error","code":429}}`)) {
+		t.Fatal("transient provider error was mistaken for quota exhaustion")
+	}
+
+	attempts := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, quotaBody)
+	}))
+	defer upstream.Close()
+
+	proxy := NewProxy(kiloRegistry(upstream.URL, "tok_live"), upstream.Client(), log.New(io.Discard, "", 0), false, false, false, true, nil, "")
+	_, _, _, err := proxy.ForwardRaw("/v1/chat/completions", httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")), map[string]any{
+		"model":    "kilo/auto",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if err == nil {
+		t.Fatal("expected the quota error to surface")
+	}
+	if attempts != 1 {
+		t.Fatalf("upstream attempts = %d, want 1 (quota is not transient)", attempts)
+	}
+}

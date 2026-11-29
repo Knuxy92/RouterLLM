@@ -926,6 +926,12 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 				p.logResp(fmt.Sprintf("upstream %s transient (retry %d/%d)", pv.Name, retry+1, maxRetries), r2, eb)
 				lastStatus = r2.StatusCode
 				lastErrBody = eb
+				if policy != nil && isKiloFreeLimitError(eb) {
+					// Free-tier quota is not a transport hiccup: ten fast
+					// re-issues would only burn the same exhausted window.
+					p.logResp("kilo free-tier quota exhausted - not retrying", r2, eb)
+					break
+				}
 				if retry < maxRetries-1 {
 					if policy != nil {
 						// Header stays readable after the body is closed.
