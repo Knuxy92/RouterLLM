@@ -105,7 +105,7 @@ system_prompt_file_opencode: system_prompt_opencode.txt
 #     max_idle_conns: 100
 #     max_idle_conns_per_host: 10
 #     idle_conn_timeout: 90s
-#     response_header_timeout: 600s
+#     response_header_timeout: 10s           # recommended; startup-only
 #     tls_handshake_timeout: 10s
 #   server:
 #     read_header_timeout: 10s
