@@ -650,12 +650,15 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 		return nil, 0, nil, false
 	}
 
-	maxRetries := settings.Current().Retry.Attempts
+	// Kilo keeps its own retry contract behind one small policy seam.
+	// Other styles stay on the shared settings-backed knob.
+	var policy *kiloRetryPolicy
 	if pv.Style == "kilo" {
-		// Kilo walks its own retry schedule — kiloRetryDelay mirrors the
-		// official CLI's exponential backoff — so it gets its own attempt
-		// count instead of the shared settings knob.
-		maxRetries = kiloRetryAttempts
+		policy = &kiloRetryPolicy{}
+	}
+	maxRetries := settings.Current().Retry.Attempts
+	if policy != nil {
+		maxRetries = policy.attempts()
 	}
 
 	pv.RecordRequest()
@@ -795,10 +798,9 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 					audit.FromContext(r.Context()).Emit(repE)
 				}
 				if retry < maxRetries-1 {
-					if pv.Style == "kilo" {
-						// Transport failure: no response headers to consult,
-						// so this is the plain exponential path.
-						if p.sleepFor(r.Context(), kiloRetryDelay(nil, retry+1)) {
+					if policy != nil {
+						// Transport failure: no response headers to consult.
+						if p.sleepFor(r.Context(), policy.delay(nil, retry+1)) {
 							return nil, lastStatus, lastErrBody, true
 						}
 						continue
@@ -827,6 +829,27 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 			}
 
 			p.captureQuota(pv.Name, key, r2.Header)
+
+			// A gateway can open the stream with 200 and only then report the
+			// real failure as an SSE error frame. Retry it here, before the
+			// response is accepted; every other first frame is replayed
+			// byte-for-byte so downstream streaming is unchanged.
+			if policy != nil && policy.replayErrorFrames() && r2.StatusCode == http.StatusOK {
+				if frame, isError := peekKiloErrorFrame(r2); isError {
+					eb := []byte(frame)
+					p.logResp(fmt.Sprintf("kilo 200 error frame via %s (retry %d/%d)", pv.Name, retry+1, maxRetries), r2, eb)
+					lastStatus, lastErrBody = r2.StatusCode, eb
+					_ = r2.Body.Close()
+					if retry < maxRetries-1 {
+						if p.sleepFor(r.Context(), policy.delay(r2.Header, retry+1)) {
+							return nil, lastStatus, lastErrBody, true
+						}
+						continue
+					}
+					lastStatus = http.StatusBadGateway
+					break
+				}
+			}
 
 			if (pv.Style == "cline" || pv.Style == "codex" || pv.Style == "opencode" || pv.Style == "workbuddy") && r2.StatusCode == http.StatusUnauthorized && !refreshed {
 				eb := ReadErrorBody(r2.Body)
@@ -904,9 +927,9 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 				lastStatus = r2.StatusCode
 				lastErrBody = eb
 				if retry < maxRetries-1 {
-					if pv.Style == "kilo" {
+					if policy != nil {
 						// Header stays readable after the body is closed.
-						if p.sleepFor(r.Context(), kiloRetryDelay(r2.Header, retry+1)) {
+						if p.sleepFor(r.Context(), policy.delay(r2.Header, retry+1)) {
 							return nil, lastStatus, lastErrBody, true
 						}
 						continue

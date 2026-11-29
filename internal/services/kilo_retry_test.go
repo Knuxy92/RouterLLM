@@ -211,3 +211,120 @@ func TestForwardKiloHonorsRetryAfterHeader(t *testing.T) {
 		t.Fatalf("elapsed = %v, want < 250ms (header ignored?)", elapsed)
 	}
 }
+
+const kiloOkStream = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+// An SSE error frame behind an HTTP 200 must re-enter the retry loop; the
+// final success stream must reach the client byte-for-byte.
+func TestForwardKiloRetriesTwoHundredErrorFrame(t *testing.T) {
+	shrinkKiloRetry(t)
+	writeKiloAccounts(t, "tok_live")
+
+	attempts := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.Header().Set("Content-Type", "text/event-stream")
+		if attempts < kiloRetryAttempts {
+			_, _ = io.WriteString(w, upstreamErrorFrame)
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			return
+		}
+		_, _ = io.WriteString(w, kiloOkStream)
+	}))
+	defer upstream.Close()
+
+	proxy := NewProxy(kiloRegistry(upstream.URL, "tok_live"), upstream.Client(), log.New(io.Discard, "", 0), false, false, false, true, nil, "")
+	resp, _, _, err := proxy.ForwardRaw("/v1/chat/completions", httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")), map[string]any{
+		"model":    "kilo/auto",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	if attempts != kiloRetryAttempts {
+		t.Fatalf("upstream attempts = %d, want %d", attempts, kiloRetryAttempts)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != kiloOkStream {
+		t.Fatalf("replayed stream = %q, want %q", body, kiloOkStream)
+	}
+}
+
+// Peeking must not duplicate, drop, or reorder bytes when the first frame is
+// an ordinary chunk; the response is served on the first attempt.
+func TestForwardKiloNonErrorFirstFrameReplayedVerbatim(t *testing.T) {
+	writeKiloAccounts(t, "tok_live")
+
+	attempts := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, kiloOkStream)
+	}))
+	defer upstream.Close()
+
+	proxy := NewProxy(kiloRegistry(upstream.URL, "tok_live"), upstream.Client(), log.New(io.Discard, "", 0), false, false, false, true, nil, "")
+	resp, _, _, err := proxy.ForwardRaw("/v1/chat/completions", httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")), map[string]any{
+		"model":    "kilo/auto",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if attempts != 1 {
+		t.Fatalf("upstream attempts = %d, want 1", attempts)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != kiloOkStream {
+		t.Fatalf("replayed stream = %q, want %q", body, kiloOkStream)
+	}
+}
+
+// Nine delays before ten attempts: a tenth sleep would push the elapsed time
+// past the 9 × 50ms threshold and catch an off-by-one in the retry loop.
+func TestForwardKiloNoSleepAfterFinalAttempt(t *testing.T) {
+	prev := kiloFastDelays
+	for i := range kiloFastDelays {
+		kiloFastDelays[i] = 50 * time.Millisecond
+	}
+	t.Cleanup(func() { kiloFastDelays = prev })
+	writeKiloAccounts(t, "tok_live")
+
+	attempts := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, upstreamErrorFrame)
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	proxy := NewProxy(kiloRegistry(upstream.URL, "tok_live"), upstream.Client(), log.New(io.Discard, "", 0), false, false, false, true, nil, "")
+	start := time.Now()
+	_, _, _, err := proxy.ForwardRaw("/v1/chat/completions", httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")), map[string]any{
+		"model":    "kilo/auto",
+		"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+	})
+	if err == nil {
+		t.Fatal("expected exhaustion on a stream of error frames")
+	}
+	if attempts != kiloRetryAttempts {
+		t.Fatalf("upstream attempts = %d, want %d", attempts, kiloRetryAttempts)
+	}
+	if elapsed := time.Since(start); elapsed >= 480*time.Millisecond {
+		t.Fatalf("elapsed = %v, want < 480ms (slept after the final attempt?)", elapsed)
+	}
+}
