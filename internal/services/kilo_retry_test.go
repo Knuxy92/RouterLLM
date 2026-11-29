@@ -17,13 +17,15 @@ import (
 	"routerllm/internal/settings"
 )
 
-// shrinkKiloRetry replaces the exponential base with 1µs for the test's
-// lifetime — attempt 10 then sleeps at most ~512µs total.
+// shrinkKiloRetry replaces every fast delay with 1µs for the test's lifetime —
+// ten attempts then spend at most ~9µs in sleeps.
 func shrinkKiloRetry(t *testing.T) {
 	t.Helper()
-	prev := kiloRetryBase
-	kiloRetryBase = time.Microsecond
-	t.Cleanup(func() { kiloRetryBase = prev })
+	prev := kiloFastDelays
+	for i := range kiloFastDelays {
+		kiloFastDelays[i] = time.Microsecond
+	}
+	t.Cleanup(func() { kiloFastDelays = prev })
 }
 
 func writeKiloAccounts(t *testing.T, token string) {
@@ -36,25 +38,27 @@ func writeKiloAccounts(t *testing.T, token string) {
 	t.Setenv("KILO_ACCOUNTS_FILE", accounts)
 }
 
-// The delay curve must match the Kilo CLI's session retry: 2s initial, ×2
-// per attempt, up to 25% jitter, capped at 30s.
-func TestKiloRetryDelayExponentialBounds(t *testing.T) {
-	tests := []struct {
-		attempt int
-		lo, hi  time.Duration
-	}{
-		{1, 2 * time.Second, 2500 * time.Millisecond},
-		{4, 16 * time.Second, 20 * time.Second},
-		{5, kiloRetryCap, kiloRetryCap}, // 32s + jitter → capped
-		{10, kiloRetryCap, kiloRetryCap},
+// No Retry-After means re-issue almost immediately: the measured upstream
+// error comes back in ~0.8s and the next request routes to a fresh provider.
+func TestKiloFastDelayCurve(t *testing.T) {
+	want := []time.Duration{
+		0, 250 * time.Millisecond, 500 * time.Millisecond,
+		time.Second, 2 * time.Second, 4 * time.Second,
+		8 * time.Second, 8 * time.Second, 8 * time.Second,
 	}
-	for _, tt := range tests {
-		for i := 0; i < 20; i++ { // jitter randomizes; sample repeatedly
-			d := kiloRetryDelay(nil, tt.attempt)
-			if d < tt.lo || d > tt.hi {
-				t.Fatalf("attempt %d delay = %v, want [%v, %v]", tt.attempt, d, tt.lo, tt.hi)
-			}
+	if len(kiloFastDelays) != kiloRetryAttempts-1 {
+		t.Fatalf("len(kiloFastDelays) = %d, want %d (no sleep after the last attempt)", len(kiloFastDelays), kiloRetryAttempts-1)
+	}
+	for i, expected := range want {
+		if got := kiloRetryDelay(nil, i+1); got != expected {
+			t.Fatalf("attempt %d delay = %v, want %v", i+1, got, expected)
 		}
+	}
+	if got := kiloRetryDelay(nil, 0); got != 0 {
+		t.Fatalf("attempt 0 delay = %v, want 0", got)
+	}
+	if got := kiloRetryDelay(nil, 100); got != 8*time.Second {
+		t.Fatalf("attempt 100 delay = %v, want the 8s cap", got)
 	}
 }
 
@@ -76,19 +80,24 @@ func TestKiloRetryDelayHeaders(t *testing.T) {
 		t.Fatalf("Retry-After seconds delay = %v, want 3s", d)
 	}
 
-	h.Set("Retry-After", "3600") // header value capped like the exponential path
-	if d := kiloRetryDelay(h, 1); d != kiloRetryCap {
-		t.Fatalf("Retry-After cap = %v, want %v", d, kiloRetryCap)
+	h.Set("Retry-After", "3600") // a real header is honoured, but capped
+	if d := kiloRetryDelay(h, 1); d != kiloHeaderCap {
+		t.Fatalf("Retry-After cap = %v, want %v", d, kiloHeaderCap)
+	}
+	h.Set("Retry-After-MS", "30000")
+	if d := kiloRetryDelay(h, 1); d != kiloHeaderCap {
+		t.Fatalf("Retry-After-MS cap = %v, want %v", d, kiloHeaderCap)
 	}
 
-	h.Set("Retry-After", time.Now().Add(2*time.Second).UTC().Format(http.TimeFormat))
-	if d := kiloRetryDelay(h, 1); d <= 0 || d > 2*time.Second {
-		t.Fatalf("Retry-After HTTP-date delay = %v, want (0, 2s]", d)
+	h.Del("Retry-After-MS")
+	h.Set("Retry-After", time.Now().Add(20*time.Second).UTC().Format(http.TimeFormat))
+	if d := kiloRetryDelay(h, 1); d <= 0 || d > kiloHeaderCap {
+		t.Fatalf("Retry-After HTTP-date delay = %v, want (0, %v]", d, kiloHeaderCap)
 	}
 
-	h.Set("Retry-After", "soon") // unusable → exponential fallback
-	if d := kiloRetryDelay(h, 1); d < 2*time.Second || d > 2500*time.Millisecond {
-		t.Fatalf("garbage Retry-After fell through = %v, want exponential 2s±jitter", d)
+	h.Set("Retry-After", "soon") // unusable → fast table
+	if d := kiloRetryDelay(h, 1); d != 0 {
+		t.Fatalf("garbage Retry-After fell through = %v, want fast delay 0", d)
 	}
 }
 
@@ -162,8 +171,8 @@ func TestForwardOpenAIRetryStaysAtSettingsAttempts(t *testing.T) {
 	}
 }
 
-// A 429 carrying Retry-After-MS overrides the exponential wait: the default
-// 2s base stays in place, so finishing well under it proves the header won.
+// A 429 carrying Retry-After-MS overrides the fast table: proving the header
+// won only needs a ceiling below the first non-zero table entry (250ms).
 func TestForwardKiloHonorsRetryAfterHeader(t *testing.T) {
 	writeKiloAccounts(t, "tok_live")
 
@@ -198,7 +207,7 @@ func TestForwardKiloHonorsRetryAfterHeader(t *testing.T) {
 	if attempts != 2 {
 		t.Fatalf("upstream attempts = %d, want 2", attempts)
 	}
-	if elapsed := time.Since(start); elapsed >= kiloRetryBase {
-		t.Fatalf("elapsed = %v, want < the 2s exponential base (header ignored?)", elapsed)
+	if elapsed := time.Since(start); elapsed >= 250*time.Millisecond {
+		t.Fatalf("elapsed = %v, want < 250ms (header ignored?)", elapsed)
 	}
 }

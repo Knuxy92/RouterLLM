@@ -1,67 +1,147 @@
 package services
 
 import (
+	"bufio"
+	"io"
 	"math"
-	"math/rand"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"routerllm/internal/kilo"
+	"routerllm/internal/util"
 )
 
-// Kilo retry knobs mirror the Kilo CLI's own session retry
-// (packages/opencode/src/session/retry.ts in kilo-org/kilocode):
-// RETRY_INITIAL_DELAY=2000, RETRY_BACKOFF_FACTOR=2, RETRY_JITTER_FACTOR=0.25,
-// RETRY_MAX_DELAY_NO_HEADERS=30_000. The attempt count is ours — the CLI
-// defaults to 5, the operator asked for 10.
+// Kilo retries are tuned for the failure we actually measured on the gateway:
+// a 429 "Provider returned error" with provider_error_code=fleet_capacity_exhausted,
+// no Retry-After header, and a fresh request that succeeds ~0.8s later because
+// OpenRouter re-routes every attempt. Waiting 2s/4s/8s/... (210s for ten
+// attempts) only held a broken provider in place. The attempt count is ours —
+// the CLI defaults to 5, the operator asked for 10.
 const kiloRetryAttempts = 10
-const kiloRetryCap = 30 * time.Second
+const kiloHeaderCap = 8 * time.Second
 
-// kiloRetryBase is the first exponential delay (2s, like the CLI). A var so
-// tests can shrink it — the same hook pattern as kilo.Client.pollInterval.
-var kiloRetryBase = 2 * time.Second
+// Index 0..8 is the wait before attempts 2..10. A var so tests can shrink it
+// to microseconds — the same hook pattern as kilo.Client.pollInterval.
+var kiloFastDelays = [...]time.Duration{
+	0,
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+	time.Second,
+	2 * time.Second,
+	4 * time.Second,
+	8 * time.Second,
+	8 * time.Second,
+	8 * time.Second,
+}
 
-// kiloRetryDelay picks the wait before the next kilo attempt the way the
-// official CLI does: the gateway's Retry-After-MS / Retry-After headers when
-// it sent one (the gateway is not guaranteed to send them), else exponential
-// backoff — 2s, 4s, 8s, ... — with up to 25% jitter, capped at 30s. The CLI
-// accepts any parseable header value, including 0 (retry immediately).
+// kiloRetryPolicy keeps the whole kilo retry contract behind one small seam.
+// Callers and tests cross this interface instead of branching on pv.Style.
+type kiloRetryPolicy struct{}
+
+func (kiloRetryPolicy) attempts() int { return kiloRetryAttempts }
+
+func (kiloRetryPolicy) delay(h http.Header, attempt int) time.Duration {
+	return kiloRetryDelay(h, attempt)
+}
+
+func (kiloRetryPolicy) replayErrorFrames() bool { return true }
+
+// rotateEachAttempt is a seam for the day a second live account exists.
+// It is deliberately not wired yet: KeyManager cursor and maxAttempts
+// semantics stay untouched.
+func (kiloRetryPolicy) rotateEachAttempt() bool { return false }
+
+// kiloRetryDelay honours a real Retry-After / Retry-After-MS (including 0),
+// capped at 8s. Without one it uses the fast table; garbage falls through.
 func kiloRetryDelay(h http.Header, attempt int) time.Duration {
 	if h != nil {
 		if ms := h.Get("Retry-After-MS"); ms != "" {
 			if v, err := strconv.ParseFloat(ms, 64); err == nil {
-				return clampDelay(time.Duration(v * float64(time.Millisecond)))
+				return clampKiloDelay(time.Duration(v * float64(time.Millisecond)))
 			}
 		}
 		if s := h.Get("Retry-After"); s != "" {
 			if v, err := strconv.ParseFloat(s, 64); err == nil {
-				return clampDelay(time.Duration(math.Ceil(v*1000) * float64(time.Millisecond)))
+				return clampKiloDelay(time.Duration(math.Ceil(v*1000) * float64(time.Millisecond)))
 			}
-			if t, err := http.ParseTime(s); err == nil && time.Until(t) > 0 {
-				return clampDelay(time.Until(t))
+			if t, err := http.ParseTime(s); err == nil {
+				if d := time.Until(t); d > 0 {
+					return clampKiloDelay(d)
+				}
 			}
 		}
 	}
-	return kiloExponentialDelay(attempt)
+	return kiloFastDelay(attempt)
 }
 
-// clampDelay keeps a header-derived wait usable: never negative, never past
-// the 30s cap (the CLI caps at the 32-bit timer limit; a long-lived proxy
-// serving many clients wants the tighter bound).
-func clampDelay(d time.Duration) time.Duration {
-	return min(max(d, 0), kiloRetryCap)
+func clampKiloDelay(d time.Duration) time.Duration {
+	return min(max(d, 0), kiloHeaderCap)
 }
 
-// kiloExponentialDelay mirrors the CLI's no-headers path: base · 2^(attempt-1)
-// plus up to 25% jitter, capped at kiloRetryCap.
-func kiloExponentialDelay(attempt int) time.Duration {
-	if attempt < 1 {
-		attempt = 1
+func kiloFastDelay(attempt int) time.Duration {
+	index := attempt - 1
+	if index < 0 {
+		index = 0
 	}
-	base := kiloRetryBase << (attempt - 1)
-	return min(base+time.Duration(float64(base)*0.25*rand.Float64()), kiloRetryCap)
+	if index >= len(kiloFastDelays) {
+		index = len(kiloFastDelays) - 1
+	}
+	return kiloFastDelays[index]
+}
+
+// replayBody replays bytes already consumed by a peek while delegating Close
+// to the original reader, so audit.TeeBody and telemetry.Watch still compose.
+type replayBody struct {
+	r   io.Reader
+	src io.ReadCloser
+}
+
+func (b *replayBody) Read(p []byte) (int, error) { return b.r.Read(p) }
+func (b *replayBody) Close() error               { return b.src.Close() }
+
+// peekKiloErrorFrame scans lines up to the first SSE data line of a 200
+// response. It always replaces resp.Body with a replaying wrapper so no bytes
+// are lost; (payload, true) means the frame was an upstream error and should
+// be retried. ReadString consumes only whole lines, so a long stream is never
+// blocked waiting to fill a large peek buffer.
+func peekKiloErrorFrame(resp *http.Response) (string, bool) {
+	if resp == nil || resp.Body == nil {
+		return "", false
+	}
+
+	br := bufio.NewReader(resp.Body)
+	var prefix strings.Builder
+	for {
+		line, err := br.ReadString('\n')
+		if len(line) > 0 {
+			prefix.WriteString(line)
+			trimmed := strings.TrimRight(line, "\r\n")
+			if strings.HasPrefix(trimmed, "data: ") {
+				payload := strings.TrimPrefix(trimmed, "data: ")
+				resp.Body = &replayBody{
+					r:   io.MultiReader(strings.NewReader(prefix.String()), br),
+					src: resp.Body,
+				}
+				if payload == "[DONE]" {
+					return "", false
+				}
+				if _, isError := util.ParseErrorFrame(payload); isError {
+					return payload, true
+				}
+				return "", false
+			}
+		}
+		if err != nil {
+			resp.Body = &replayBody{
+				r:   io.MultiReader(strings.NewReader(prefix.String()), br),
+				src: resp.Body,
+			}
+			return "", false
+		}
+	}
 }
 
 // kiloOrgMissOnce guards the store-miss warning so a mis-keyed provider (a
