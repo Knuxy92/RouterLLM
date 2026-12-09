@@ -15,17 +15,12 @@ import (
 	"routerllm/internal/util"
 )
 
-// Kilo retries are tuned for the failure we actually measured on the gateway:
-// a 429 "Provider returned error" with provider_error_code=fleet_capacity_exhausted,
-// no Retry-After header, and a fresh request that succeeds ~0.8s later because
-// OpenRouter re-routes every attempt. Waiting 2s/4s/8s/... (210s for ten
-// attempts) only held a broken provider in place. The attempt count is ours —
-// the CLI defaults to 5, the operator asked for 10.
+// Kilo's gateway re-routes a failed attempt to a fresh provider within ~1s,
+// so ten short attempts work better than the CLI's five. Retry-After wins.
 const kiloRetryAttempts = 10
 const kiloHeaderCap = 8 * time.Second
 
-// Index 0..8 is the wait before attempts 2..10. A var so tests can shrink it
-// to microseconds — the same hook pattern as kilo.Client.pollInterval.
+// Wait before attempts 2..10; a var so tests can shrink it.
 var kiloFastDelays = [...]time.Duration{
 	0,
 	250 * time.Millisecond,
@@ -66,14 +61,7 @@ func clampKiloDelay(d time.Duration) time.Duration {
 }
 
 func kiloFastDelay(attempt int) time.Duration {
-	index := attempt - 1
-	if index < 0 {
-		index = 0
-	}
-	if index >= len(kiloFastDelays) {
-		index = len(kiloFastDelays) - 1
-	}
-	return kiloFastDelays[index]
+	return kiloFastDelays[min(max(attempt-1, 0), len(kiloFastDelays)-1)]
 }
 
 // isKiloFreeLimitError separates the two 429 shapes the gateway sends:

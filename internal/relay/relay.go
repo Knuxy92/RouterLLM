@@ -143,11 +143,9 @@ func relayBin() string {
 	return "bun"
 }
 
-// SetEgressProxy hands every relay child an HTTPS_PROXY/HTTP_PROXY pair, so
-// the Bun TLS handshake leaves through that address. An empty value keeps the
-// inherited environment. Changing the value stops the children spawned under
-// the old proxy: their tunnel would otherwise keep using an address the
-// operator already replaced.
+// SetEgressProxy gives every relay child an HTTPS_PROXY/HTTP_PROXY pair.
+// Changing it stops children spawned under the old proxy, so their tunnel
+// cannot keep using a replaced address.
 func (m *Manager) SetEgressProxy(proxy string) {
 	proxy = strings.TrimSpace(proxy)
 
