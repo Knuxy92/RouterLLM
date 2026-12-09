@@ -41,10 +41,6 @@ const (
 	envBin      = "OPENCODE_RELAY_BIN"
 	envUpstream = "OPENCODE_RELAY_UPSTREAM"
 
-	// legacyPort is the manual systemd relay's default port; a base_url
-	// pointing there predates this feature and must not be double-wrapped.
-	legacyPort = 9999
-
 	healthBudget = 6 * time.Second
 	healthTick   = 150 * time.Millisecond
 )
@@ -180,14 +176,6 @@ func (m *Manager) SetEgressProxy(proxy string) {
 		case <-time.After(2 * time.Second):
 		}
 	}
-}
-
-// EgressProxy reports the proxy the children are currently spawned with.
-func (m *Manager) EgressProxy() string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	return m.egressProxy
 }
 
 // procKey identifies a child. The proxy is part of the key so a reload that

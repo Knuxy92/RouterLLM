@@ -38,23 +38,6 @@ var kiloFastDelays = [...]time.Duration{
 	8 * time.Second,
 }
 
-// kiloRetryPolicy keeps the whole kilo retry contract behind one small seam.
-// Callers and tests cross this interface instead of branching on pv.Style.
-type kiloRetryPolicy struct{}
-
-func (kiloRetryPolicy) attempts() int { return kiloRetryAttempts }
-
-func (kiloRetryPolicy) delay(h http.Header, attempt int) time.Duration {
-	return kiloRetryDelay(h, attempt)
-}
-
-func (kiloRetryPolicy) replayErrorFrames() bool { return true }
-
-// rotateEachAttempt is a seam for the day a second live account exists.
-// It is deliberately not wired yet: KeyManager cursor and maxAttempts
-// semantics stay untouched.
-func (kiloRetryPolicy) rotateEachAttempt() bool { return false }
-
 // kiloRetryDelay honours a real Retry-After / Retry-After-MS (including 0),
 // capped at 8s. Without one it uses the fast table; garbage falls through.
 func kiloRetryDelay(h http.Header, attempt int) time.Duration {

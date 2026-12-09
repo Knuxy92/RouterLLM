@@ -37,14 +37,6 @@ const activeSlug = Astro.url.pathname.replace(/\/$/, "").split("/").pop() || "da
         }
       } catch (_) {}
     </script>
-    <script is:inline src={base + "vendor/lucide.min.js"}></script>
-    <script is:inline>
-      window.addEventListener("load", function () {
-        window.setTimeout(function () {
-          window.lucide?.createIcons()
-        }, 1000)
-      })
-    </script>
   </head>
   <body class="min-h-dvh bg-background font-sans text-foreground antialiased">
     <LoginGate client:load />
@@ -57,12 +49,16 @@ const activeSlug = Astro.url.pathname.replace(/\/$/, "").split("/").pop() || "da
           class="sticky top-0 z-20 flex h-14 items-center gap-3 border-b bg-background/95 px-4 backdrop-blur"
         >
           <button id="menu-btn" class="rounded-md border p-1.5 md:hidden" type="button">
-            <i data-lucide="menu" class="size-4"></i>
+            <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 6h16" /><path d="M4 12h16" /><path d="M4 18h16" />
+            </svg>
           </button>
 
           <div class="flex items-center gap-1.5 text-sm">
             <span class="font-medium">RouterLLM</span>
-            <i data-lucide="chevron-right" class="size-3.5 text-muted-foreground"></i>
+            <svg class="size-3.5 text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m9 18 6-6-6-6" />
+            </svg>
             <span id="page-title" class="text-muted-foreground">{title}</span>
           </div>
 
@@ -72,7 +68,9 @@ const activeSlug = Astro.url.pathname.replace(/\/$/, "").split("/").pop() || "da
               type="button"
               class="hidden items-center gap-2 rounded-md border bg-muted/40 px-3 py-1.5 text-sm text-muted-foreground hover:bg-accent sm:flex"
             >
-              <i data-lucide="search" class="size-3.5"></i>
+              <svg class="size-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />
+              </svg>
               <span class="text-xs">Search requests, models…</span>
               <span class="kbd ml-6">⌘K</span>
             </button>
@@ -99,7 +97,9 @@ const activeSlug = Astro.url.pathname.replace(/\/$/, "").split("/").pop() || "da
                   type="button"
                   class="flex w-full items-center gap-2 rounded-sm px-2.5 py-1.5 text-sm text-destructive hover:bg-accent"
                 >
-                  <i data-lucide="log-out" class="size-4"></i>Sign out
+                  <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><polyline points="16 17 21 12 16 7" /><line x1="21" x2="9" y1="12" y2="12" />
+                  </svg>Sign out
                 </button>
               </div>
             </div>
@@ -116,7 +116,9 @@ const activeSlug = Astro.url.pathname.replace(/\/$/, "").split("/").pop() || "da
     <div id="dialog-root"></div>
     <dialog id="cmdk" class="cmdk-dialog">
       <div class="flex items-center gap-2.5 border-b px-4 py-3">
-        <i data-lucide="search" class="size-4 flex-none text-muted-foreground"></i>
+        <svg class="size-4 flex-none text-muted-foreground" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />
+        </svg>
         <input
           id="cmdk-input"
           name="cmdk-query"

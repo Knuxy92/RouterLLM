@@ -3,7 +3,7 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /* ---------------------------------------------------------------------------
-   RouterLLM admin — tokens ported 1:1 from the approved wireframe (v0.3).
+   RouterLLM admin theme tokens.
    Light: shadcn neutral on white. Dark: layered soft dark (surfaces do the
    separating; text is off-white, never pure white).
 --------------------------------------------------------------------------- */
@@ -104,7 +104,7 @@
 html.authed #page-login { display: none; }
 html.authed #app { display: block; }
 
-/* --- component classes (verbatim from the wireframe) ---------------------- */
+/* --- component classes --------------------------------------------------- */
 
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: hsl(var(--muted-foreground) / .25); border-radius: 8px; border: 2px solid transparent; background-clip: content-box; }

@@ -11,8 +11,6 @@ import (
 	"routerllm/internal/settings"
 )
 
-const watchInterval = 3 * time.Second
-
 func ConfigPath() string {
 	if path := os.Getenv("ROUTERLLM_CONFIG_FILE"); path != "" {
 		return path

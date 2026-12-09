@@ -2,7 +2,7 @@
 
 Astro (static output) + React islands + TypeScript + Tailwind 4. Go embeds the
 built `internal/admin/dist` and serves it at `/admin/*`; no separate frontend
-server. Vendored lucide icons live in `public/vendor/`.
+server.
 
 ```bash
 pnpm install          # once
@@ -24,13 +24,9 @@ binary serves the committed `internal/admin/dist`, not the live source.
 - `src/components/` — React islands (`Dashboard`, `RequestLogs`, `ProvidersModels`, `ModelsDetail`) + shared shell components
 - `src/lib/` — typed API (`api.ts`), pure-JS HMAC (`hmac.ts`), adapters (`data.ts`), OpenCode catalog join (`catalog.ts`), external store (`store.ts`), wire types (`types.ts`)
 - `src/styles/global.css` — Tailwind 4 tokens + component classes
-- `wireframe/index.html` — original static design mock, kept as design reference
-- `scripts/port-html.mjs` / `patch-html.mjs` — one-time scripts that generated the old `index.html`
 
 ## Nav
 
 - Platform: Dashboard (`/admin/dashboard`), Request logs (`/admin/logs`)
 - Management: Providers & Models (`/admin/providers`)
 - docs: Models detail (`/admin/models`) — tabs Configured / OpenCode / provider catalogs; metadata joined from `models.opencode.ai/api.json` (browser fetch, CORS OK; Kilo gateway skipped due to CORS), no cache, no API changes
-
-See `docs/plans/astro-migration.md` in the repo root for the full migration plan.

@@ -51,12 +51,12 @@ func TestChildEnvSetsProxyAndKeepsLoopbackOut(t *testing.T) {
 
 func TestSetEgressProxyStopsStaleChild(t *testing.T) {
 	m := New(nil, io.Discard)
-	if got := m.EgressProxy(); got != "" {
+	if got := m.egressProxy; got != "" {
 		t.Fatalf("initial egress = %q, want empty", got)
 	}
 
 	m.SetEgressProxy("http://127.0.0.1:40000")
-	if got := m.EgressProxy(); got != "http://127.0.0.1:40000" {
+	if got := m.egressProxy; got != "http://127.0.0.1:40000" {
 		t.Fatalf("egress = %q, want the new proxy", got)
 	}
 }
