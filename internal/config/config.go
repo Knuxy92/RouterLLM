@@ -13,6 +13,7 @@ import (
 	"routerllm/internal/model"
 	"routerllm/internal/relay"
 	"routerllm/internal/settings"
+	"routerllm/internal/warp"
 )
 
 type ProviderConfig struct {
@@ -40,6 +41,7 @@ type Config struct {
 	AllowClientHeaders   []string
 	SystemPrompt         string
 	OpencodeSystemPrompt string
+	WarpOpencode         *warp.Config
 	Settings             settings.Settings
 	Providers            []ProviderConfig
 	Client               *http.Client
@@ -67,6 +69,15 @@ func Load() *Config {
 	return cfg
 }
 
+// ApplyOpencodeRelay is the exported entry point for the config reload path.
+// Load applies the relay rewrite once at startup; a hot reload parses a fresh
+// document, so without this call every reload silently reverts opencode
+// base_urls to the direct origin — and any egress proxy configured for the
+// relay would stop applying.
+func ApplyOpencodeRelay(cfg *Config) {
+	applyOpencodeRelay(cfg)
+}
+
 // applyOpencodeRelay routes opencode providers through a local Bun TLS relay
 // when OPENCODE_TLS_RELAY is enabled. The gateway scores clients at the
 // transport level — from datacenter IPs only Bun-family clients pass its
@@ -78,6 +89,14 @@ func applyOpencodeRelay(cfg *Config) {
 	if !relay.Enabled() {
 		return
 	}
+	// The egress proxy must be installed before Resolve spawns (or reuses)
+	// children: a child carries the proxy it was started with, so setting it
+	// afterwards would leave the base_urls pointing at a stale tunnel.
+	egress := ""
+	if cfg.WarpOpencode != nil && cfg.WarpOpencode.Enabled {
+		egress = cfg.WarpOpencode.Proxy
+	}
+	relay.Default().SetEgressProxy(egress)
 	for i := range cfg.Providers {
 		pc := &cfg.Providers[i]
 		if pc.Style != "opencode" || pc.Disabled {

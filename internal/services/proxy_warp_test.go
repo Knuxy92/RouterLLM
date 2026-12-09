@@ -1,0 +1,107 @@
+package services
+
+import (
+	"context"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"routerllm/internal/warp"
+)
+
+// fakeWarpRotator stands in for the WARP manager so the 429 branch can be
+// exercised without a daemon.
+type fakeWarpRotator struct {
+	rotate  bool
+	rotated int
+}
+
+func (f *fakeWarpRotator) Rotate(context.Context) bool {
+	f.rotated++
+
+	return f.rotate
+}
+
+func (f *fakeWarpRotator) Status() warp.Snapshot {
+	return warp.Snapshot{Enabled: true}
+}
+
+func opencodeLimitBody() string {
+	return `{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached"}}`
+}
+
+func TestOpencode429RotatesWarpAndRetries(t *testing.T) {
+	attempts := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		if attempts == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, opencodeLimitBody())
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	proxy := NewProxy(opencodeAnonRegistry(upstream, "anonymous"), upstream.Client(),
+		log.New(io.Discard, "", 0), false, false, false, false, nil, "")
+	rotator := &fakeWarpRotator{rotate: true}
+	proxy.SetWarp(rotator)
+
+	resp, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
+		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")),
+		anonChatBody())
+	if err != nil {
+		t.Fatalf("ForwardRaw: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 after the rotated retry", resp.StatusCode)
+	}
+	if attempts != 2 {
+		t.Fatalf("upstream attempts = %d, want 2 (429 then retry)", attempts)
+	}
+	if rotator.rotated != 1 {
+		t.Fatalf("rotations = %d, want 1", rotator.rotated)
+	}
+}
+
+func TestOpencode429WithoutRotationKeepsOldBehaviour(t *testing.T) {
+	attempts := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, opencodeLimitBody())
+	}))
+	defer upstream.Close()
+
+	proxy := NewProxy(opencodeAnonRegistry(upstream, "anonymous"), upstream.Client(),
+		log.New(io.Discard, "", 0), false, false, false, false, nil, "")
+	rotator := &fakeWarpRotator{rotate: false}
+	proxy.SetWarp(rotator)
+
+	resp, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
+		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")),
+		anonChatBody())
+	if err == nil {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		t.Fatal("ForwardRaw succeeded although the bucket never changed")
+	}
+	if attempts != 1 {
+		t.Fatalf("upstream attempts = %d, want 1 (no retry without a new bucket)", attempts)
+	}
+	if rotator.rotated != 1 {
+		t.Fatalf("rotation attempts = %d, want 1", rotator.rotated)
+	}
+	if proxy.anonGateFor("oc-anon").allowed(time.Now()) {
+		t.Fatal("anonymous gate must still trip when rotation fails")
+	}
+}

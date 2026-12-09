@@ -24,12 +24,16 @@ Bun.serve({
     const headers = new Headers(req.headers);
     headers.delete("host");
     headers.delete("content-length");
+
+    // Bun 1.3.14 through HTTPS_PROXY resets a streamed request body
+    // (ECONNRESET after 15s) while a buffered body forwards fine. The relay
+    // exists to tunnel TLS, not to stream uploads, so buffer instead.
+    const hasBody = req.method !== "GET" && req.method !== "HEAD";
+    const body = hasBody && req.body ? await req.arrayBuffer() : undefined;
     return fetch(upstreamUrl, {
       method: req.method,
       headers,
-      body: req.body,
-      // @ts-ignore
-      duplex: "half",
+      body,
     });
   },
 });

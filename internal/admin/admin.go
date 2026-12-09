@@ -19,6 +19,7 @@ import (
 	"routerllm/internal/settings"
 	"routerllm/internal/telemetry"
 	"routerllm/internal/util"
+	"routerllm/internal/warp"
 )
 
 const adminDisabledMessage = "admin API is disabled — set ROUTERLLM_ADMIN_TOKEN to enable it"
@@ -38,6 +39,8 @@ type Deps struct {
 	Quota func(provider, key string) (quota.Snapshot, bool)
 	// Models lists a provider's live model catalog; nil disables the endpoint.
 	Models func(context.Context, string) (services.ModelCatalog, error)
+	// Warp reports the opencode egress rotation state; nil omits it.
+	Warp func() *warp.Snapshot
 }
 
 func Mount(r chi.Router, deps Deps) {

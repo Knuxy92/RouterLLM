@@ -26,9 +26,18 @@ client ──► RouterLLM (:1765)
   relay is returned unchanged — never double-wrapped).
 - The relay script (`bun-relay.ts`, embedded via `go:embed`, materialized in
   `os.TempDir()/routerllm-relay/`) forwards path, query, headers and the
-  streaming body verbatim; only the transport and origin change.
+  request body; only the transport and origin change. The body is buffered
+  before `fetch` because Bun 1.3.14 through an egress proxy resets a streamed
+  body (`ECONNRESET` after 15s) while a buffered one forwards normally.
 - The manager supervises the child: exit → respawn with backoff (1s→30s).
   `Manager.Stop` (wired via `defer` in `main`) kills it on shutdown.
+
+## Egress proxy
+
+`Manager.SetEgressProxy` gives each child `HTTPS_PROXY`/`HTTP_PROXY` (loopback
+in `NO_PROXY`), which is how `warp_opencode` sends opencode egress through the
+WARP proxy. Children are keyed by upstream **and** proxy, so changing the proxy
+respawns them instead of leaving the old tunnel in place.
 
 ## Env vars
 

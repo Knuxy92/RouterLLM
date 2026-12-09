@@ -1,6 +1,7 @@
 package services
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"routerllm/internal/quota"
 	"routerllm/internal/settings"
 	"routerllm/internal/telemetry"
+	"routerllm/internal/warp"
 	"routerllm/internal/workbuddy"
 )
 
@@ -78,6 +80,56 @@ type Proxy struct {
 	telemetry            atomic.Pointer[telemetry.Store]
 	// anonGates holds one bolt-mode gate per provider name (proxy_opencode_anon.go).
 	anonGates sync.Map
+	// warpMu guards warpRotator; rotations are rare, so a mutex beats
+	// atomics here and keeps the interface type usable.
+	warpMu      sync.Mutex
+	warpRotator warpRotator
+}
+
+// warpRotator is the slice of the warp manager the proxy needs. Keeping it an
+// interface lets the 429 branch be tested without a WARP daemon.
+type warpRotator interface {
+	Rotate(ctx context.Context) bool
+	Status() warp.Snapshot
+}
+
+// SetWarp installs the egress rotator used when an opencode leg hits its free
+// tier. Passing nil disables rotation.
+func (p *Proxy) SetWarp(r warpRotator) {
+	p.warpMu.Lock()
+	p.warpRotator = r
+	p.warpMu.Unlock()
+}
+
+// rotateWarp asks the configured rotator for a new egress bucket. It reports
+// false when no rotator is installed or the rotation did not produce a
+// verified new bucket.
+func (p *Proxy) rotateWarp(ctx context.Context) bool {
+	p.warpMu.Lock()
+	r := p.warpRotator
+	p.warpMu.Unlock()
+
+	if r == nil {
+		return false
+	}
+
+	return r.Rotate(ctx)
+}
+
+// WarpStatus reports the rotator snapshot for the admin console, or nil when
+// no rotator is configured.
+func (p *Proxy) WarpStatus() *warp.Snapshot {
+	p.warpMu.Lock()
+	r := p.warpRotator
+	p.warpMu.Unlock()
+
+	if r == nil {
+		return nil
+	}
+
+	snapshot := r.Status()
+
+	return &snapshot
 }
 
 // debug controls the per-request routing trace (which model, which provider

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -24,6 +25,7 @@ import (
 	"routerllm/internal/settings"
 	"routerllm/internal/telemetry"
 	"routerllm/internal/util"
+	"routerllm/internal/warp"
 )
 
 func main() {
@@ -110,6 +112,17 @@ func main() {
 	proxy.SetOpencodeSystemPrompt(cfg.OpencodeSystemPrompt)
 	proxy.SetDedupeTools(cfg.DedupeTools)
 	proxy.SetClampToolSchemas(cfg.ClampToolSchemas, cfg.ToolSchemaMaxDepth)
+
+	var warpMgr *warp.Manager
+	if cfg.WarpOpencode != nil && cfg.WarpOpencode.Enabled {
+		warpMgr = warp.New(*cfg.WarpOpencode, logger.Printf)
+		if err := warpMgr.Ensure(context.Background()); err != nil {
+			logger.Fatalf("warp_opencode: %v", err)
+		}
+		proxy.SetWarp(warpMgr)
+		defer warpMgr.Stop()
+	}
+
 	logRegistry(logger, registry)
 	logger.Printf("loaded %d provider(s) (%d active), %d model(s), debug=%t, advanced_debug=%t, log_file=%t", registry.TotalProviders(), registry.ActiveProviders(), len(registry.AllModels()), debug, advancedDebug, logFile != nil)
 
@@ -132,7 +145,30 @@ func main() {
 	}
 	proxy.SetTelemetry(teleStore)
 
-	applyConfig := func(next *config.Config) {
+	applyConfig := func(next *config.Config) error {
+		// WARP first: a failed Ensure must reject the config before the relay
+		// stops its old children or the registry swaps.
+		if next.WarpOpencode != nil && next.WarpOpencode.Enabled {
+			if warpMgr == nil || warpMgr.Config() != *next.WarpOpencode {
+				candidate := warp.New(*next.WarpOpencode, logger.Printf)
+				if err := candidate.Ensure(context.Background()); err != nil {
+					return fmt.Errorf("warp_opencode: %w", err)
+				}
+				proxy.SetWarp(candidate)
+				if warpMgr != nil {
+					warpMgr.Stop()
+				}
+				warpMgr = candidate
+			}
+		} else {
+			proxy.SetWarp(nil)
+			if warpMgr != nil {
+				warpMgr.Stop()
+				warpMgr = nil
+			}
+		}
+
+		config.ApplyOpencodeRelay(next)
 		reloaded := provider.Rebuild(next.Providers, next.Routes, next.Cooldown, proxy.Registry())
 		proxy.Apply(reloaded, next.SystemPrompt)
 		proxy.SetOpencodeSystemPrompt(next.OpencodeSystemPrompt)
@@ -142,6 +178,8 @@ func main() {
 		logRegistry(logger, reloaded)
 		reloadTracker.RecordSuccess()
 		logger.Printf("config reloaded: %d provider(s) (%d active), %d model(s)", reloaded.TotalProviders(), reloaded.ActiveProviders(), len(reloaded.AllModels()))
+
+		return nil
 	}
 
 	reloader := config.NewReloader(configPath, config.Hash(configPath), logger, applyConfig, reloadTracker.RecordFailure)
@@ -156,6 +194,7 @@ func main() {
 		Reload:    reloader.Reload,
 		Quota:     proxy.Quota,
 		Models:    proxy.ListProviderModels,
+		Warp:      proxy.WarpStatus,
 		Test: func(r *http.Request, req services.TestRequest) *services.TestResult {
 			return proxy.RunTest(r.Context(), req)
 		},

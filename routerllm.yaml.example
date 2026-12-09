@@ -40,6 +40,26 @@ system_prompt_file_opencode: system_prompt_opencode.txt
                                     # when a key gets 401/402/403, it's
                                     # skipped for this duration
 
+# --- OpenCode egress rotation (optional) -------------------------------------
+# The OpenCode gateway counts free-model requests per source network per UTC
+# day and answers a spent bucket with 429 FreeUsageLimitError. When enabled,
+# a 429 on an opencode leg reconnects Cloudflare WARP so the next attempt
+# leaves from a fresh bucket, then retries once. Requires OPENCODE_TLS_RELAY=1:
+# opencode traffic leaves through the Bun relay child, never the Go client, so
+# the relay is the only place an egress proxy can take effect. WARP itself must
+# run in proxy mode; the block puts it there on startup.
+#
+# warp_opencode:
+#   enabled: false                 # default: off
+#   proxy: http://127.0.0.1:40000  # WARP proxy-mode listener (HTTP CONNECT + SOCKS5)
+#   warp_bin: warp-cli             # override the CLI path
+#   rotate_on_limit: true          # rotate when an opencode leg answers 429
+#   rotate_max: 5                  # successful rotations per window (0 = unlimited)
+#   rotate_window: 30m
+#   settle: 4s                     # delay after connect before the verify probe
+#   verify_attempts: 3             # retries when the reconnect keeps the same bucket
+#   verify_url: https://www.cloudflare.com/cdn-cgi/trace
+
 # --- Settings ----------------------------------------------------------------
 # Every value below was hardcoded before this block existed. Each key is
 # optional: an absent key keeps its built-in default, so deleting the whole

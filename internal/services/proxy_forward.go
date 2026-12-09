@@ -664,6 +664,10 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 	pv.RecordRequest()
 	var lastStatus int
 	var lastErrBody []byte
+	// One rotation per user send: a fresh bucket that is already spent means
+	// the day's quota is genuinely gone, and rotating again would only burn
+	// the rate-limit budget.
+	warpRotated := false
 
 	// One user send keeps one OpenCode session across every key attempt and
 	// retry — the native CLI never rotates the session mid-conversation.
@@ -904,6 +908,17 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 			if pv.Style == "opencode" && r2.StatusCode == http.StatusTooManyRequests {
 				eb := ReadErrorBody(r2.Body)
 				r2.Body.Close()
+				// A spent free-tier bucket is per egress network, not per
+				// account: reconnecting WARP moves the whole leg onto a fresh
+				// daily bucket, so the same key can retry immediately. The
+				// rotation is not a transient retry — the retry counter stays
+				// where it was so the normal backoff budget is untouched.
+				if !warpRotated && p.rotateWarp(r.Context()) {
+					warpRotated = true
+					p.log.Printf("opencode 429 via %s — rotated warp egress, retrying", pv.Name)
+					retry--
+					continue
+				}
 				if key == opencodeAnonKey {
 					// Anonymous door shut: bolt falls through to the login
 					// pool, anonymous-only returns the exhaustion upstream.

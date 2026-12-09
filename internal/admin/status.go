@@ -6,6 +6,7 @@ import (
 
 	"routerllm/internal/provider"
 	"routerllm/internal/quota"
+	"routerllm/internal/warp"
 )
 
 type KeyState struct {
@@ -63,6 +64,7 @@ type Status struct {
 	Providers       []ProviderStatus `json:"providers"`
 	Models          []ModelStatus    `json:"models"`
 	SkippedRoutes   []string         `json:"skipped_routes"`
+	Warp            *warp.Snapshot   `json:"warp,omitempty"`
 }
 
 func (d Deps) buildStatus() Status {
@@ -79,6 +81,11 @@ func (d Deps) buildStatus() Status {
 
 	countModelsPerProvider(providers, models)
 
+	var warpStatus *warp.Snapshot
+	if d.Warp != nil {
+		warpStatus = d.Warp()
+	}
+
 	return Status{
 		UptimeSeconds:   int(time.Since(d.StartedAt).Seconds()),
 		ConfigPath:      d.Editor.Path(),
@@ -89,6 +96,7 @@ func (d Deps) buildStatus() Status {
 		Providers:       providers,
 		Models:          models,
 		SkippedRoutes:   reg.SkippedRoutes(),
+		Warp:            warpStatus,
 	}
 }
 

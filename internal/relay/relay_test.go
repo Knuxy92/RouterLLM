@@ -19,6 +19,48 @@ func bunAvailable(t *testing.T) bool {
 	return true
 }
 
+func TestChildEnvWithoutEgressInherits(t *testing.T) {
+	if env := childEnv(""); env != nil {
+		t.Fatalf("childEnv(\"\") = %v, want nil so the child inherits the parent environment", env)
+	}
+}
+
+func TestChildEnvSetsProxyAndKeepsLoopbackOut(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://stale.example:1")
+	t.Setenv("NO_PROXY", "stale.example")
+
+	env := childEnv("http://127.0.0.1:40000")
+	values := map[string]string{}
+	for _, entry := range env {
+		name, value, ok := strings.Cut(entry, "=")
+		if ok {
+			values[name] = value
+		}
+	}
+
+	if values["HTTPS_PROXY"] != "http://127.0.0.1:40000" {
+		t.Fatalf("HTTPS_PROXY = %q, want the configured egress", values["HTTPS_PROXY"])
+	}
+	if values["HTTP_PROXY"] != "http://127.0.0.1:40000" {
+		t.Fatalf("HTTP_PROXY = %q, want the configured egress", values["HTTP_PROXY"])
+	}
+	if !strings.Contains(values["NO_PROXY"], "127.0.0.1") {
+		t.Fatalf("NO_PROXY = %q, want loopback exempt", values["NO_PROXY"])
+	}
+}
+
+func TestSetEgressProxyStopsStaleChild(t *testing.T) {
+	m := New(nil, io.Discard)
+	if got := m.EgressProxy(); got != "" {
+		t.Fatalf("initial egress = %q, want empty", got)
+	}
+
+	m.SetEgressProxy("http://127.0.0.1:40000")
+	if got := m.EgressProxy(); got != "http://127.0.0.1:40000" {
+		t.Fatalf("egress = %q, want the new proxy", got)
+	}
+}
+
 func TestUpstreamForPrefersEnv(t *testing.T) {
 	t.Setenv(envUpstream, "https://custom.example/")
 	if got := UpstreamFor("https://opencode.ai/inference/openai"); got != "https://custom.example" {

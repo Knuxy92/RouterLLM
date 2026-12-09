@@ -68,6 +68,64 @@
       "type": "string",
       "description": "Path to a file whose contents are prepended as the leading system message on style: opencode legs only."
     },
+    "warp_opencode": {
+      "description": "Automatic Cloudflare WARP egress rotation for opencode legs. Requires OPENCODE_TLS_RELAY=1: opencode traffic leaves through the Bun relay child, so the relay is the only place an egress proxy takes effect. The block puts warp-cli into proxy mode and connects on startup and on every reload. Disabled by default.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Rotate the WARP egress when an opencode leg answers 429. Enabling this without OPENCODE_TLS_RELAY=1 is a config error."
+        },
+        "proxy": {
+          "type": "string",
+          "format": "uri",
+          "default": "http://127.0.0.1:40000",
+          "description": "WARP proxy-mode listener URL (HTTP CONNECT + SOCKS5). Its port is applied through warp-cli on startup and reload."
+        },
+        "warp_bin": {
+          "type": "string",
+          "default": "warp-cli",
+          "description": "Path to the warp-cli executable."
+        },
+        "rotate_on_limit": {
+          "type": "boolean",
+          "default": true,
+          "description": "Rotate on an opencode 429. Off keeps the block configured but never reconnects."
+        },
+        "rotate_max": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 5,
+          "description": "Successful rotations allowed per rotate_window; 0 removes the cap."
+        },
+        "rotate_window": {
+          "type": "string",
+          "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$",
+          "default": "30m",
+          "description": "Sliding window the rotation cap is counted over."
+        },
+        "settle": {
+          "type": "string",
+          "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))+$",
+          "default": "4s",
+          "description": "Delay after warp-cli connect before the verify probe."
+        },
+        "verify_attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 3,
+          "description": "Reconnect attempts before a rotation is reported as failed because the bucket did not change."
+        },
+        "verify_url": {
+          "type": "string",
+          "format": "uri",
+          "default": "https://www.cloudflare.com/cdn-cgi/trace",
+          "description": "Endpoint probed through the WARP proxy to read ip= and warp=; it must return the cloudflare trace format."
+        }
+      }
+    },
     "providers": {
       "type": "array",
       "description": "Upstream provider configurations.",

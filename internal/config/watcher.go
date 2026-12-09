@@ -38,7 +38,7 @@ func Hash(path string) [32]byte {
 type Reloader struct {
 	path   string
 	logger *log.Logger
-	apply  func(*Config)
+	apply  func(*Config) error
 	reject func(error)
 
 	mu         sync.Mutex
@@ -46,7 +46,7 @@ type Reloader struct {
 	lastReject string
 }
 
-func NewReloader(path string, baseline [32]byte, logger *log.Logger, apply func(*Config), reject func(error)) *Reloader {
+func NewReloader(path string, baseline [32]byte, logger *log.Logger, apply func(*Config) error, reject func(error)) *Reloader {
 	return &Reloader{
 		path:    path,
 		logger:  logger,
@@ -90,10 +90,18 @@ func (r *Reloader) applyLocked(data []byte, next [32]byte) error {
 		return err
 	}
 
+	// The hash is recorded only after apply succeeds: an apply can fail for a
+	// reason outside the file (the WARP daemon briefly unreachable), and
+	// pinning the content here would make the next tick read it as applied.
+	if err := r.apply(cfg); err != nil {
+		r.fail(err)
+
+		return err
+	}
+
 	r.current = next
 	r.lastReject = ""
 	settings.Set(cfg.Settings)
-	r.apply(cfg)
 
 	return nil
 }

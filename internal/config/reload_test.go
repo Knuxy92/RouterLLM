@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -183,8 +184,10 @@ func TestWatchAppliesValidChange(t *testing.T) {
 	defer cancel()
 
 	applied := make(chan *Config, 1)
-	reloader := NewReloader(path, Hash(path), log.New(os.Stderr, "", 0), func(cfg *Config) {
+	reloader := NewReloader(path, Hash(path), log.New(os.Stderr, "", 0), func(cfg *Config) error {
 		applied <- cfg
+
+		return nil
 	}, nil)
 	go reloader.Watch(ctx)
 
@@ -229,8 +232,10 @@ func TestWatchRejectsInvalidChangeAndKeepsWatching(t *testing.T) {
 	applied := make(chan *Config, 1)
 	rejected := make(chan error, 1)
 	logs := &syncBuffer{}
-	reloader := NewReloader(path, Hash(path), log.New(logs, "", 0), func(cfg *Config) {
+	reloader := NewReloader(path, Hash(path), log.New(logs, "", 0), func(cfg *Config) error {
 		applied <- cfg
+
+		return nil
 	}, func(err error) {
 		rejected <- err
 	})
@@ -274,8 +279,10 @@ func TestReloadIsIdempotentForUnchangedContent(t *testing.T) {
 	writeConfig(t, path, validConfig)
 
 	var applies int
-	reloader := NewReloader(path, Hash(path), log.New(os.Stderr, "", 0), func(*Config) {
+	reloader := NewReloader(path, Hash(path), log.New(os.Stderr, "", 0), func(*Config) error {
 		applies++
+
+		return nil
 	}, nil)
 
 	if err := reloader.Reload(); err != nil {
@@ -308,8 +315,10 @@ func TestReloadRetriesWhenOnlyAReferencedFileAppeared(t *testing.T) {
 	writeConfig(t, path, validConfig)
 
 	var applied []*Config
-	reloader := NewReloader(path, Hash(path), log.New(&syncBuffer{}, "", 0), func(cfg *Config) {
+	reloader := NewReloader(path, Hash(path), log.New(&syncBuffer{}, "", 0), func(cfg *Config) error {
 		applied = append(applied, cfg)
+
+		return nil
 	}, nil)
 
 	writeConfig(t, path, validConfig+"\nsystem_prompt_file: "+filepath.ToSlash(promptPath)+"\n")
@@ -357,7 +366,7 @@ func TestReloadPublishesSettingsSnapshot(t *testing.T) {
 
 	// A zero baseline forces the first Reload to apply instead of no-opping on
 	// an unchanged hash.
-	reloader := NewReloader(path, [32]byte{}, log.New(&syncBuffer{}, "", 0), func(*Config) {}, nil)
+	reloader := NewReloader(path, [32]byte{}, log.New(&syncBuffer{}, "", 0), func(*Config) error { return nil }, nil)
 	if err := reloader.Reload(); err != nil {
 		t.Fatalf("initial Reload() = %v", err)
 	}
@@ -395,7 +404,7 @@ settings:
 
 	// A zero baseline forces the first Reload to apply instead of no-opping on
 	// an unchanged hash.
-	reloader := NewReloader(path, [32]byte{}, log.New(&syncBuffer{}, "", 0), func(*Config) {}, nil)
+	reloader := NewReloader(path, [32]byte{}, log.New(&syncBuffer{}, "", 0), func(*Config) error { return nil }, nil)
 	if err := reloader.Reload(); err != nil {
 		t.Fatalf("initial Reload() = %v", err)
 	}
@@ -411,5 +420,40 @@ settings:
 
 	if got := settings.Current().Limits.RequestBodyBytes; got != 4096 {
 		t.Fatalf("request_body_bytes = %d, want the last accepted 4096", got)
+	}
+}
+
+func TestReloadRetriesWhenApplyFails(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "routerllm.yaml")
+	writeConfig(t, path, validConfig)
+
+	var attempts int
+	var rejected []error
+	reloader := NewReloader(path, Hash(path), log.New(&syncBuffer{}, "", 0), func(*Config) error {
+		attempts++
+		if attempts == 1 {
+			return errors.New("warp daemon unreachable")
+		}
+
+		return nil
+	}, func(err error) {
+		rejected = append(rejected, err)
+	})
+
+	writeConfig(t, path, strings.Replace(validConfig, "model-a", "model-b", 1))
+
+	if err := reloader.Reload(); err == nil {
+		t.Fatal("Reload() = nil, want the apply error to surface")
+	}
+	if len(rejected) != 1 {
+		t.Fatalf("reject callbacks = %d, want 1", len(rejected))
+	}
+
+	// Same bytes, next tick: a failed apply must not be recorded as applied.
+	if err := reloader.Reload(); err != nil {
+		t.Fatalf("second Reload() = %v, want the retry to succeed", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("apply attempts = %d, want 2", attempts)
 	}
 }

@@ -1,9 +1,11 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	"routerllm/internal/opencode"
 	"routerllm/internal/relay"
 	"routerllm/internal/settings"
+	"routerllm/internal/warp"
 	"routerllm/internal/workbuddy"
 
 	"gopkg.in/yaml.v3"
@@ -44,10 +47,37 @@ type yamlConfig struct {
 	AllowClientHeaders       []string       `yaml:"allow_client_headers,omitempty"`
 	SystemPromptFile         string         `yaml:"system_prompt_file,omitempty"`
 	OpencodeSystemPromptFile string         `yaml:"system_prompt_file_opencode,omitempty"`
+	WarpOpencode             *yamlWarp      `yaml:"warp_opencode,omitempty"`
 	Settings                 yamlSettings   `yaml:"settings,omitempty"`
 	Providers                []yamlProvider `yaml:"providers"`
 	Routes                   []model.Rule   `yaml:"routes,omitempty"`
 }
+
+// yamlWarp is the warp_opencode block. Every field is a pointer so an absent
+// key keeps the built-in default instead of decoding to the zero value — the
+// block is optional and a partially written one must not silently disable a
+// rotation.
+type yamlWarp struct {
+	Enabled        *bool   `yaml:"enabled,omitempty"`
+	Proxy          *string `yaml:"proxy,omitempty"`
+	WarpBin        *string `yaml:"warp_bin,omitempty"`
+	RotateOnLimit  *bool   `yaml:"rotate_on_limit,omitempty"`
+	RotateMax      *int    `yaml:"rotate_max,omitempty"`
+	RotateWindow   *string `yaml:"rotate_window,omitempty"`
+	Settle         *string `yaml:"settle,omitempty"`
+	VerifyAttempts *int    `yaml:"verify_attempts,omitempty"`
+	VerifyURL      *string `yaml:"verify_url,omitempty"`
+}
+
+const (
+	warpDefaultProxy          = "http://127.0.0.1:40000"
+	warpDefaultBin            = "warp-cli"
+	warpDefaultRotateMax      = 5
+	warpDefaultRotateWindow   = 30 * time.Minute
+	warpDefaultSettle         = 4 * time.Second
+	warpDefaultVerifyAttempts = 3
+	warpDefaultVerifyURL      = "https://www.cloudflare.com/cdn-cgi/trace"
+)
 
 // yamlSettings starts from settings.Default so an absent key keeps its built-in
 // value. Decoding into a pre-seeded struct is what makes the block optional:
@@ -241,6 +271,11 @@ func yamlToConfig(yc *yamlConfig, configPath string) (*Config, error) {
 		toolSchemaMaxDepth = DefaultToolSchemaMaxDepth
 	}
 
+	warpCfg, err := resolveWarp(yc.WarpOpencode)
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := &Config{
 		Port:                 port,
 		Cooldown:             cooldown,
@@ -252,6 +287,7 @@ func yamlToConfig(yc *yamlConfig, configPath string) (*Config, error) {
 		AllowClientHeaders:   yc.AllowClientHeaders,
 		SystemPrompt:         systemPrompt,
 		OpencodeSystemPrompt: opencodeSystemPrompt,
+		WarpOpencode:         warpCfg,
 		Settings:             yc.Settings.resolved(),
 		Providers:            providers,
 		Client:               client,
@@ -265,6 +301,116 @@ func yamlToConfig(yc *yamlConfig, configPath string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// resolveWarp turns the optional warp_opencode block into a resolved config,
+// filling every unset key from the built-in default. A nil block yields nil so
+// the proxy can tell "not configured" from "configured but disabled".
+func resolveWarp(yw *yamlWarp) (*warp.Config, error) {
+	if yw == nil {
+		return nil, nil
+	}
+
+	cfg := &warp.Config{
+		Proxy:          warpDefaultProxy,
+		WarpBin:        warpDefaultBin,
+		RotateOnLimit:  true,
+		RotateMax:      warpDefaultRotateMax,
+		RotateWindow:   warpDefaultRotateWindow,
+		Settle:         warpDefaultSettle,
+		VerifyAttempts: warpDefaultVerifyAttempts,
+		VerifyURL:      warpDefaultVerifyURL,
+	}
+
+	if yw.Enabled != nil {
+		cfg.Enabled = *yw.Enabled
+	}
+	if yw.Proxy != nil {
+		cfg.Proxy = strings.TrimRight(strings.TrimSpace(*yw.Proxy), "/")
+	}
+	if yw.WarpBin != nil {
+		cfg.WarpBin = strings.TrimSpace(*yw.WarpBin)
+	}
+	if yw.RotateOnLimit != nil {
+		cfg.RotateOnLimit = *yw.RotateOnLimit
+	}
+	if yw.RotateMax != nil {
+		cfg.RotateMax = *yw.RotateMax
+	}
+	if yw.RotateWindow != nil {
+		d, err := time.ParseDuration(*yw.RotateWindow)
+		if err != nil {
+			return nil, fmt.Errorf("invalid warp_opencode.rotate_window %q: %w", *yw.RotateWindow, err)
+		}
+		cfg.RotateWindow = d
+	}
+	if yw.Settle != nil {
+		d, err := time.ParseDuration(*yw.Settle)
+		if err != nil {
+			return nil, fmt.Errorf("invalid warp_opencode.settle %q: %w", *yw.Settle, err)
+		}
+		cfg.Settle = d
+	}
+	if yw.VerifyAttempts != nil {
+		cfg.VerifyAttempts = *yw.VerifyAttempts
+	}
+	if yw.VerifyURL != nil {
+		cfg.VerifyURL = strings.TrimSpace(*yw.VerifyURL)
+	}
+
+	if err := validateWarp(cfg); err != nil {
+		return nil, err
+	}
+
+	return cfg, nil
+}
+
+func validateWarp(cfg *warp.Config) error {
+	if cfg.Proxy == "" {
+		return errors.New("warp_opencode.proxy is required")
+	}
+
+	parsed, err := url.Parse(cfg.Proxy)
+	if err != nil {
+		return fmt.Errorf("warp_opencode.proxy %q is not a URL: %w", cfg.Proxy, err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return fmt.Errorf("warp_opencode.proxy %q must use the http or https scheme", cfg.Proxy)
+	}
+	if parsed.Host == "" || parsed.Port() == "" {
+		return fmt.Errorf("warp_opencode.proxy %q must carry a host and a port", cfg.Proxy)
+	}
+
+	if cfg.WarpBin == "" {
+		return errors.New("warp_opencode.warp_bin must not be empty")
+	}
+	if cfg.RotateMax < 0 {
+		return fmt.Errorf("warp_opencode.rotate_max must not be negative, got %d", cfg.RotateMax)
+	}
+	if cfg.RotateWindow <= 0 {
+		return fmt.Errorf("warp_opencode.rotate_window must be positive, got %s", cfg.RotateWindow)
+	}
+	if cfg.Settle < 0 {
+		return fmt.Errorf("warp_opencode.settle must not be negative, got %s", cfg.Settle)
+	}
+	if cfg.VerifyAttempts < 1 {
+		return fmt.Errorf("warp_opencode.verify_attempts must be at least 1, got %d", cfg.VerifyAttempts)
+	}
+
+	verify, err := url.Parse(cfg.VerifyURL)
+	if err != nil || verify.Scheme == "" || verify.Host == "" {
+		return fmt.Errorf("warp_opencode.verify_url %q is not an absolute URL", cfg.VerifyURL)
+	}
+
+	// The egress proxy only matters behind the Bun relay: the gateway scores
+	// the TLS stack, so a Go-issued request is rejected before the IP is even
+	// considered. Enabling the block without the relay would rotate an address
+	// nothing uses.
+	if cfg.Enabled && !relay.Enabled() {
+		return errors.New("warp_opencode.enabled requires OPENCODE_TLS_RELAY=1 — opencode egress only leaves through the Bun relay, so a rotated address on the Go client would never reach the gateway")
+	}
+
+	return nil
 }
 
 func loadSystemPrompt(path, configPath, key string) (string, error) {

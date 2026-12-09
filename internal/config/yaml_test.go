@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -1586,5 +1587,118 @@ routes:
 `)
 	if _, err := loadYAML(wrongStyle); err == nil || !strings.Contains(err.Error(), "only applies to style opencode") {
 		t.Fatalf("error = %v, want the opencode-only rejection", err)
+	}
+}
+
+func warpConfigYAML(extra string) string {
+	return `
+providers:
+  - name: oc
+    style: openai
+    base_url: https://example.com
+    api_key: sk-test
+routes:
+  - model_id: m
+    routes:
+      - provider: oc
+        model: m
+warp_opencode:
+` + extra
+}
+
+func TestLoadYAMLWarpAbsentKeepsManagerOff(t *testing.T) {
+	path := writeTempYAML(t, warpConfigYAML("  enabled: false\n"))
+
+	cfg, err := loadYAML(path)
+	if err != nil {
+		t.Fatalf("loadYAML: %v", err)
+	}
+	if cfg.WarpOpencode == nil {
+		t.Fatal("WarpOpencode = nil, want a resolved config for an explicit block")
+	}
+	if cfg.WarpOpencode.Enabled {
+		t.Fatal("Enabled = true, want false")
+	}
+}
+
+func TestLoadYAMLWarpDefaults(t *testing.T) {
+	path := writeTempYAML(t, warpConfigYAML("  proxy: http://127.0.0.1:41000\n"))
+
+	cfg, err := loadYAML(path)
+	if err != nil {
+		t.Fatalf("loadYAML: %v", err)
+	}
+
+	w := cfg.WarpOpencode
+	if w == nil {
+		t.Fatal("WarpOpencode = nil, want a resolved config")
+	}
+	if w.Enabled {
+		t.Error("enabled = true, want false by default")
+	}
+	if w.Proxy != "http://127.0.0.1:41000" {
+		t.Errorf("proxy = %q, want the override", w.Proxy)
+	}
+	if w.WarpBin != "warp-cli" {
+		t.Errorf("warp_bin = %q, want warp-cli", w.WarpBin)
+	}
+	if !w.RotateOnLimit {
+		t.Error("rotate_on_limit = false, want true by default")
+	}
+	if w.RotateMax != 5 {
+		t.Errorf("rotate_max = %d, want 5", w.RotateMax)
+	}
+	if w.RotateWindow != 30*time.Minute {
+		t.Errorf("rotate_window = %s, want 30m", w.RotateWindow)
+	}
+	if w.Settle != 4*time.Second {
+		t.Errorf("settle = %s, want 4s", w.Settle)
+	}
+	if w.VerifyAttempts != 3 {
+		t.Errorf("verify_attempts = %d, want 3", w.VerifyAttempts)
+	}
+	if w.VerifyURL != "https://www.cloudflare.com/cdn-cgi/trace" {
+		t.Errorf("verify_url = %q, want the cloudflare trace endpoint", w.VerifyURL)
+	}
+}
+
+func TestLoadYAMLWarpEnabledRequiresRelay(t *testing.T) {
+	t.Setenv("OPENCODE_TLS_RELAY", "0")
+	path := writeTempYAML(t, warpConfigYAML("  enabled: true\n"))
+
+	if _, err := loadYAML(path); err == nil || !strings.Contains(err.Error(), "OPENCODE_TLS_RELAY") {
+		t.Fatalf("loadYAML error = %v, want an OPENCODE_TLS_RELAY requirement", err)
+	}
+}
+
+func TestLoadYAMLWarpEnabledWithRelay(t *testing.T) {
+	t.Setenv("OPENCODE_TLS_RELAY", "1")
+	path := writeTempYAML(t, warpConfigYAML("  enabled: true\n  rotate_max: 2\n  settle: 1s\n"))
+
+	cfg, err := loadYAML(path)
+	if err != nil {
+		t.Fatalf("loadYAML: %v", err)
+	}
+	if !cfg.WarpOpencode.Enabled || cfg.WarpOpencode.RotateMax != 2 || cfg.WarpOpencode.Settle != time.Second {
+		t.Fatalf("WarpOpencode = %#v, want the overrides applied", cfg.WarpOpencode)
+	}
+}
+
+func TestLoadYAMLWarpRejectsBadValues(t *testing.T) {
+	cases := map[string]string{
+		"bad proxy":         "  proxy: not-a-url\n",
+		"proxy no port":     "  proxy: http://127.0.0.1\n",
+		"negative max":      "  rotate_max: -1\n",
+		"zero window":       "  rotate_window: 0s\n",
+		"zero attempts":     "  verify_attempts: 0\n",
+		"bad rotate window": "  rotate_window: nonsense\n",
+	}
+	for name, block := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := writeTempYAML(t, warpConfigYAML(block))
+			if _, err := loadYAML(path); err == nil {
+				t.Fatalf("loadYAML accepted %q", block)
+			}
+		})
 	}
 }

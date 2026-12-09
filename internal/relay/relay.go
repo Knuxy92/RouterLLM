@@ -94,13 +94,15 @@ type Manager struct {
 	log *log.Logger
 	out io.Writer
 
-	mu    sync.Mutex
-	procs map[string]*proc // upstream origin -> supervised child
-	ports map[string]int   // upstream origin -> sticky port across respawns
+	mu          sync.Mutex
+	procs       map[string]*proc // upstream origin (+ egress proxy) -> supervised child
+	ports       map[string]int   // upstream origin -> sticky port across respawns
+	egressProxy string           // HTTPS_PROXY handed to every child; empty = direct
 }
 
 type proc struct {
 	upstream string
+	egress   string // egress proxy the child was spawned with
 	port     int
 	backoff  time.Duration
 
@@ -145,10 +147,60 @@ func relayBin() string {
 	return "bun"
 }
 
+// SetEgressProxy hands every relay child an HTTPS_PROXY/HTTP_PROXY pair, so
+// the Bun TLS handshake leaves through that address. An empty value keeps the
+// inherited environment. Changing the value stops the children spawned under
+// the old proxy: their tunnel would otherwise keep using an address the
+// operator already replaced.
+func (m *Manager) SetEgressProxy(proxy string) {
+	proxy = strings.TrimSpace(proxy)
+
+	m.mu.Lock()
+	if m.egressProxy == proxy {
+		m.mu.Unlock()
+
+		return
+	}
+	m.egressProxy = proxy
+	stale := make([]*proc, 0, len(m.procs))
+	for key, p := range m.procs {
+		if p.egress != proxy {
+			stale = append(stale, p)
+			delete(m.procs, key)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, p := range stale {
+		p.cancel()
+	}
+	for _, p := range stale {
+		select {
+		case <-p.done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+// EgressProxy reports the proxy the children are currently spawned with.
+func (m *Manager) EgressProxy() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.egressProxy
+}
+
+// procKey identifies a child. The proxy is part of the key so a reload that
+// changes it spawns a fresh child instead of reusing one wired to the old
+// address.
+func procKey(upstream, proxy string) string {
+	return upstream + "|" + proxy
+}
+
 // Ensure returns a local relay origin ("http://127.0.0.1:<port>") that
 // forwards to the given upstream origin, spawning the child when needed. It
 // is safe to call on every config load: an already-supervised child for the
-// same upstream is reused.
+// same upstream and egress proxy is reused.
 func (m *Manager) Ensure(ctx context.Context, upstream string) (string, error) {
 	upstream = strings.TrimRight(strings.TrimSpace(upstream), "/")
 	if upstream == "" {
@@ -156,12 +208,14 @@ func (m *Manager) Ensure(ctx context.Context, upstream string) (string, error) {
 	}
 
 	m.mu.Lock()
-	if p, ok := m.procs[upstream]; ok && p.ctx.Err() == nil {
+	egress := m.egressProxy
+	key := procKey(upstream, egress)
+	if p, ok := m.procs[key]; ok && p.ctx.Err() == nil {
 		m.mu.Unlock()
 		return p.baseURL(), nil
 	}
+	delete(m.procs, key)
 	m.mu.Unlock()
-	delete(m.procs, upstream)
 
 	port, err := m.portFor(upstream)
 	if err != nil {
@@ -170,6 +224,7 @@ func (m *Manager) Ensure(ctx context.Context, upstream string) (string, error) {
 
 	p := &proc{
 		upstream: upstream,
+		egress:   egress,
 		port:     port,
 		backoff:  time.Second,
 	}
@@ -185,7 +240,7 @@ func (m *Manager) Ensure(ctx context.Context, upstream string) (string, error) {
 	go m.supervise(p)
 
 	m.mu.Lock()
-	m.procs[upstream] = p
+	m.procs[key] = p
 	m.mu.Unlock()
 
 	return p.baseURL(), nil
@@ -294,6 +349,33 @@ func (m *Manager) portFor(upstream string) (int, error) {
 	return picked, nil
 }
 
+// childEnv builds the environment for a relay child. Without an egress proxy
+// the child inherits the parent environment unchanged, which is what it always
+// did. With one, HTTPS_PROXY/HTTP_PROXY point at it and NO_PROXY keeps the
+// loopback health probe and any local upstream out of the tunnel — a fixed
+// proxy URL is not loopback-exempt the way ProxyFromEnvironment is.
+func childEnv(egress string) []string {
+	if egress == "" {
+		return nil
+	}
+
+	env := make([]string, 0, len(os.Environ())+4)
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(name) {
+		case "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY":
+			continue
+		}
+		env = append(env, entry)
+	}
+
+	return append(env,
+		"HTTPS_PROXY="+egress,
+		"HTTP_PROXY="+egress,
+		"NO_PROXY=localhost,127.0.0.1,::1",
+	)
+}
+
 func (m *Manager) startProc(p *proc) error {
 	script, err := m.writeScript()
 	if err != nil {
@@ -322,6 +404,7 @@ func (m *Manager) startProc(p *proc) error {
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	cmd.WaitDelay = 3 * time.Second
+	cmd.Env = childEnv(p.egress)
 
 	// Pdeathsig (Linux) must be installed while pinned to one OS thread, or
 	// the Go runtime can migrate the goroutine and kill the child early.
