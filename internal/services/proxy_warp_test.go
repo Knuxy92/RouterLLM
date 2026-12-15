@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"routerllm/internal/warp"
 )
@@ -85,34 +86,32 @@ func TestOpencode429WithoutRotationKeepsOldBehaviour(t *testing.T) {
 	rotator := &fakeWarpRotator{rotate: false}
 	proxy.SetWarp(rotator)
 
-	resp, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
-		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")),
-		anonChatBody())
-	if err == nil {
+	// Rotation failure leads into the free-limit wait, which blocks until
+	// the context ends — bound each send so the test does not wait it out.
+	send := func() error {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(""))
+		ctx, cancel := context.WithTimeout(req.Context(), 200*time.Millisecond)
+		defer cancel()
+		resp, _, _, err := proxy.ForwardRaw("/v1/chat/completions", req.WithContext(ctx), anonChatBody())
 		if resp != nil {
 			resp.Body.Close()
 		}
+
+		return err
+	}
+	if err := send(); err == nil {
 		t.Fatal("ForwardRaw succeeded although the bucket never changed")
 	}
 	if attempts != 1 {
-		t.Fatalf("upstream attempts = %d, want 1 (no retry without a new bucket)", attempts)
+		t.Fatalf("upstream attempts = %d, want 1 (one hit, then the free-limit wait)", attempts)
 	}
 	if rotator.rotated != 1 {
 		t.Fatalf("rotation attempts = %d, want 1", rotator.rotated)
 	}
 	// Rotation failure is not cached either: the next send reaches the
 	// upstream again (one rotation attempt per send).
-	resp2, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
-		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")),
-		anonChatBody())
-	if err == nil {
-		if resp2 != nil {
-			resp2.Body.Close()
-		}
+	if err := send(); err == nil {
 		t.Fatal("second ForwardRaw succeeded although the bucket never changed")
-	}
-	if resp2 != nil {
-		resp2.Body.Close()
 	}
 	if attempts != 2 {
 		t.Fatalf("upstream attempts = %d after two sends, want 2 (no local gate)", attempts)

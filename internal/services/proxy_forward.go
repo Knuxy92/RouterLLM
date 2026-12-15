@@ -899,15 +899,21 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 			}
 
 			// The OpenCode gateway answers both real free-tier exhaustion and
-			// its soft shape rejection with the same 429 FreeUsageLimitError.
-			// Retrying the same account never helps either way, so it sits out
-			// the key manager's cooldown window and the pool moves on.
+			// its soft shape rejection with the same 429 FreeUsageLimitError,
+			// carrying a Retry-After on the order of an hour. A spent bucket
+			// refills with time, so instead of failing the request the proxy
+			// waits the advertised window and retries the same credential,
+			// repeating until the attempt succeeds or the client disconnects
+			// (the request context is the bound). Two cases keep the old
+			// immediate move: a bolt anonymous attempt with a live login pool
+			// falls through to that pool at once, and a 429 whose body is not
+			// the free-tier limit keeps the cooldown behaviour.
 			if pv.Style == "opencode" && r2.StatusCode == http.StatusTooManyRequests {
 				eb := ReadErrorBody(r2.Body)
 				r2.Body.Close()
 				// A spent free-tier bucket is per egress network, not per
 				// account: reconnecting WARP moves the whole leg onto a fresh
-				// daily bucket, so the same key can retry immediately. The
+				// bucket, so the same key can retry immediately. The
 				// rotation is not a transient retry — the retry counter stays
 				// where it was so the normal backoff budget is untouched.
 				if !warpRotated && p.rotateWarp(r.Context()) {
@@ -916,10 +922,31 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 					retry--
 					continue
 				}
+				if key == opencodeAnonKey && pv.Keys.AliveCount() > 0 {
+					// Bolt with a live login pool: fall through to it now
+					// instead of waiting out the anonymous bucket.
+					p.logResp(fmt.Sprintf("opencode anonymous usage-limited via %s", pv.Name), r2, eb)
+					lastStatus = r2.StatusCode
+					lastErrBody = eb
+					break
+				}
+				if bytes.Contains(eb, []byte("FreeUsageLimitError")) {
+					wait := openCodeRetryWait(r2.Header)
+					if key == opencodeAnonKey {
+						p.logResp(fmt.Sprintf("opencode anonymous usage-limited via %s", pv.Name), r2, eb)
+					} else {
+						p.logResp(fmt.Sprintf("key %s usage-limited via %s", maskKey(key), pv.Name), r2, eb)
+					}
+					lastStatus = r2.StatusCode
+					lastErrBody = eb
+					p.log.Printf("opencode free-limit via %s — waiting %v before retrying the same credential", pv.Name, wait)
+					if p.sleepFor(r.Context(), wait) {
+						return nil, lastStatus, lastErrBody, true
+					}
+					retry--
+					continue
+				}
 				if key == opencodeAnonKey {
-					// Anonymous bucket spent: bolt falls through to the login
-					// pool, anonymous-only returns the exhaustion upstream.
-					// Nothing is cached — the next request tries again.
 					p.logResp(fmt.Sprintf("opencode anonymous usage-limited via %s", pv.Name), r2, eb)
 					lastStatus = r2.StatusCode
 					lastErrBody = eb

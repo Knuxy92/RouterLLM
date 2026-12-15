@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
 
 	"routerllm/internal/adapter"
 	"routerllm/internal/opencode"
@@ -219,6 +223,33 @@ func clampOpenCodeMaxTokens(body map[string]any, keys ...string) {
 			body[key] = float64(openCodeMinMaxTokens)
 		}
 	}
+}
+
+// openCodeFreeLimitDefaultWait paces free-limit retries when the gateway
+// sends no usable Retry-After. Real 429s observed live carry ~3600-4300s;
+// the default only governs header-less (e.g. synthetic) responses.
+const openCodeFreeLimitDefaultWait = time.Minute
+
+// openCodeRetryWait reads the gateway's Retry-After (delta-seconds or
+// HTTP-date) verbatim — deliberately unclamped, unlike the Kilo policy: the
+// free-tier window is on the order of an hour, and sleeping less than the
+// advertised window only buys another refused attempt. A missing,
+// unparseable, or non-positive header falls back to the default wait.
+func openCodeRetryWait(header http.Header) time.Duration {
+	if header != nil {
+		if value := strings.TrimSpace(header.Get("Retry-After")); value != "" {
+			if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds > 0 {
+				return time.Duration(seconds) * time.Second
+			}
+			if when, err := http.ParseTime(value); err == nil {
+				if wait := time.Until(when); wait > 0 {
+					return wait
+				}
+			}
+		}
+	}
+
+	return openCodeFreeLimitDefaultWait
 }
 
 func mergeToolNameRestore(dst, src map[string]string) map[string]string {
