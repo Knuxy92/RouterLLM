@@ -102,6 +102,7 @@ func TestSetHeaders(t *testing.T) {
 
 	want := map[string]string{
 		"User-Agent":            UserAgent,
+		"Accept":                "text/event-stream",
 		"X-Opencode-Session":    "ses_abc",
 		"X-Session-Id":          "ses_abc",
 		"X-Opencode-Session-Id": "ses_abc",
@@ -151,79 +152,77 @@ func TestSetHeadersWithOrg(t *testing.T) {
 	}
 }
 
-func TestRequiredToolsMatchNames(t *testing.T) {
+func TestRequiredExecuteToolMatchesCLIModeDefinition(t *testing.T) {
 	names := RequiredToolNames()
-	table := RequiredToolDetail()
-
-	if len(names) == 0 {
-		t.Fatal("no required tools")
-	}
-	if len(table) != len(names) {
-		t.Fatalf("table has %d tools, names has %d", len(table), len(names))
+	if len(names) != 1 || names[0] != "execute" {
+		t.Fatalf("RequiredToolNames() = %v, want [execute]", names)
 	}
 
 	tools := RequiredTools()
-	if len(tools) != len(names) {
-		t.Fatalf("got %d tools, want %d", len(tools), len(names))
+	if len(tools) != 1 {
+		t.Fatalf("RequiredTools() returned %d tools, want 1 (the real Code Mode execute)", len(tools))
+	}
+	tool := tools[0]
+	if tool["type"] != "function" {
+		t.Fatalf("tool type = %v, want function", tool["type"])
+	}
+	fn, ok := tool["function"].(map[string]any)
+	if !ok {
+		t.Fatalf("function = %v, want map", tool["function"])
+	}
+	if fn["name"] != "execute" {
+		t.Fatalf("name = %v, want execute", fn["name"])
+	}
+	desc, _ := fn["description"].(string)
+	if !strings.HasPrefix(desc, "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose results.") {
+		t.Fatalf("description = %q, want the captured Code Mode preamble", desc)
+	}
+	for _, want := range []string{
+		"The `sessionID` global is the calling session's ID.",
+		"Put multi-line text in an input block and read it as `inputs.<name>`",
+	} {
+		if !strings.Contains(desc, want) {
+			t.Errorf("description missing %q", want)
+		}
+	}
+	if fn["strict"] != false {
+		t.Fatalf("strict = %v, want false", fn["strict"])
 	}
 
-	for i, name := range names {
-		// The rename pass keys off RequiredToolNames and the injection pass
-		// keys off RequiredTools. If these ever disagree, a colliding client
-		// tool is renamed without its replacement ever being injected.
-		want := table[i].Name
-		if name != want {
-			t.Fatalf("names[%d] = %q, want %q (table entry)", i, name, want)
-		}
+	params, ok := fn["parameters"].(map[string]any)
+	if !ok {
+		t.Fatalf("parameters = %v, want map", fn["parameters"])
+	}
+	if params["type"] != "object" {
+		t.Fatalf("parameters.type = %v, want object", params["type"])
+	}
+	if params["additionalProperties"] != false {
+		t.Fatalf("parameters.additionalProperties = %v, want false", params["additionalProperties"])
+	}
+	req, ok := params["required"].([]any)
+	if !ok || len(req) != 1 || req[0] != "code" {
+		t.Fatalf("parameters.required = %v, want [code]", params["required"])
+	}
 
-		tool := tools[i]
-		if tool["type"] != "function" {
-			t.Fatalf("tool %d type = %v, want function", i, tool["type"])
-		}
-		fn, ok := tool["function"].(map[string]any)
-		if !ok {
-			t.Fatalf("tool %d function = %v, want map", i, tool["function"])
-		}
-		if fn["name"] != want {
-			t.Fatalf("tool %d name = %v, want %q", i, fn["name"], want)
-		}
-		if fn["description"] != table[i].Desc {
-			t.Fatalf("tool %d description = %v, want %q", i, fn["description"], table[i].Desc)
-		}
-		if fn["strict"] != false {
-			t.Fatalf("tool %d strict = %v, want false", i, fn["strict"])
-		}
-
-		params, ok := fn["parameters"].(map[string]any)
-		if !ok {
-			t.Fatalf("tool %d parameters = %v, want map", i, fn["parameters"])
-		}
-		if len(params) != 4 {
-			t.Fatalf("tool %d parameters = %v, want type/properties/required/additionalProperties", i, params)
-		}
-		props, ok := params["properties"].(map[string]any)
-		if !ok || len(props) != len(table[i].Properties) {
-			t.Fatalf("tool %d properties = %v, want %d entries", i, params["properties"], len(table[i].Properties))
-		}
-		for _, p := range table[i].Properties {
-			if _, ok := props[p]; !ok {
-				t.Fatalf("tool %d properties missing %q", i, p)
-			}
-		}
-		if req, ok := params["required"].([]string); !ok || len(req) != len(table[i].Required) {
-			t.Fatalf("tool %d required = %v, want %v", i, params["required"], table[i].Required)
-		}
-		if params["type"] != "object" {
-			t.Fatalf("tool %d parameters type = %v, want object", i, params["type"])
-		}
-		if params["additionalProperties"] != false {
-			t.Fatalf("tool %d additionalProperties = %v, want false", i, params["additionalProperties"])
-		}
+	props, ok := params["properties"].(map[string]any)
+	if !ok || len(props) != 3 {
+		t.Fatalf("parameters.properties = %v, want code/timeout/background", params["properties"])
+	}
+	code, _ := props["code"].(map[string]any)
+	if code["type"] != "string" {
+		t.Errorf("code.type = %v, want string", code["type"])
+	}
+	timeout, _ := props["timeout"].(map[string]any)
+	if timeout["type"] != "integer" || timeout["exclusiveMinimum"] != float64(0) || timeout["description"] == "" {
+		t.Errorf("timeout schema = %v, want integer exclusiveMinimum 0 with description", timeout)
+	}
+	background, _ := props["background"].(map[string]any)
+	if background["type"] != "boolean" || background["description"] == "" {
+		t.Errorf("background schema = %v, want boolean with description", background)
 	}
 }
 
 func TestRequiredToolsReturnsIndependentCopies(t *testing.T) {
-	table := RequiredToolDetail()
 	first := RequiredTools()
 
 	first[0]["type"] = "mutated"
@@ -232,7 +231,7 @@ func TestRequiredToolsReturnsIndependentCopies(t *testing.T) {
 	params := fn["parameters"].(map[string]any)
 	props := params["properties"].(map[string]any)
 	props["injected"] = true
-	params["required"] = []string{"injected"}
+	params["required"] = []any{"injected"}
 
 	second := RequiredTools()
 	if second[0]["type"] != "function" {
@@ -242,15 +241,15 @@ func TestRequiredToolsReturnsIndependentCopies(t *testing.T) {
 	if !ok {
 		t.Fatalf("second call function not a map")
 	}
-	if fn2["name"] != table[0].Name {
-		t.Fatalf("second call name = %v, want %q", fn2["name"], table[0].Name)
+	if fn2["name"] != "execute" {
+		t.Fatalf("second call name = %v, want execute", fn2["name"])
 	}
 	params2 := fn2["parameters"].(map[string]any)
 	props2 := params2["properties"].(map[string]any)
 	if _, leaked := props2["injected"]; leaked {
 		t.Fatalf("second call properties = %v, want the original set", props2)
 	}
-	if req2 := params2["required"].([]string); len(req2) != len(table[0].Required) {
-		t.Fatalf("second call required = %v, want %v", req2, table[0].Required)
+	if req2, ok := params2["required"].([]any); !ok || len(req2) != 1 || req2[0] != "code" {
+		t.Fatalf("second call required = %v, want [code]", params2["required"])
 	}
 }

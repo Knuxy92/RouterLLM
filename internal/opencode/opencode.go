@@ -2,94 +2,41 @@ package opencode
 
 import (
 	"crypto/rand"
+	_ "embed"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 )
 
 const UserAgent = "opencode/latest/2.3.2/cli"
 
-// ToolDef describes one tool the gateway requires on every dialect. Desc is
-// the description the client would send for its own tool of that name, so the
-// upstream model is not told the definition is a placeholder.
-type ToolDef struct {
-	Name       string
-	Desc       string
-	Properties []string
-	Required   []string
-}
+// requiredExecuteToolJSON is the Code Mode execute tool definition captured
+// from the real Rune CLI (v0.0.0-dev-1441). The gateway's structural gate
+// checks the tool schema itself: placeholder edit/read/shell/write definitions
+// or a rep-tool {"tool","arguments"} execute draw a soft 429
+// FreeUsageLimitError, while this exact definition passes.
+//
+//go:embed required_execute_tool.json
+var requiredExecuteToolJSON []byte
 
-// requiredTools is the single source of truth for the gateway's tool set.
-// RequiredToolNames and RequiredTools both read it, so the names a client tool
-// is renamed away from can never drift from the definitions injected in.
-var requiredTools = []ToolDef{
-	{
-		Name:       "edit",
-		Desc:       "Edit the contents of a file by finding and replacing exact text. DONT USE THIS TOOL, ERROR TOOL",
-		Properties: []string{"oldString", "newString", "replaceAll"},
-		Required:   []string{"path", "oldString", "newString"},
-	},
-	{
-		Name:       "read",
-		Desc:       "Read the contents of a file or directory. DONT USE THIS TOOL, ERROR TOOL",
-		Properties: []string{"path", "offset", "limit"},
-		Required:   []string{"path"},
-	},
-	{
-		Name:       "shell",
-		Desc:       "Execute a shell command and return its output. DONT USE THIS TOOL, ERROR TOOL",
-		Properties: []string{"command", "workdir", "timeout", "background"},
-		Required:   []string{"command"},
-	},
-	{
-		Name:       "write",
-		Desc:       "Writes a file to the local filesystem. DONT USE THIS TOOL, ERROR TOOL",
-		Properties: []string{"path", "content"},
-		Required:   []string{"path", "content"},
-	},
-}
+const requiredExecuteToolName = "execute"
 
 // RequiredToolNames is the reserved-name set: a client tool colliding with one
 // of these is renamed for the upstream call and mapped back on the response.
 func RequiredToolNames() []string {
-	names := make([]string, 0, len(requiredTools))
-	for _, t := range requiredTools {
-		names = append(names, t.Name)
-	}
-
-	return names
+	return []string{requiredExecuteToolName}
 }
 
-// RequiredToolDetail exposes the table itself so callers can read a tool's
-// schema, not just the rendered definition.
-func RequiredToolDetail() []ToolDef {
-	return append([]ToolDef(nil), requiredTools...)
-}
-
+// RequiredTools returns fresh, independent copies of the gateway-required
+// tool definitions. Re-decoding each call keeps callers free to mutate the
+// returned maps without leaking state between requests.
 func RequiredTools() []map[string]any {
-	tools := make([]map[string]any, len(requiredTools))
-	for i, t := range requiredTools {
-		props := make(map[string]any, len(t.Properties))
-		for _, p := range t.Properties {
-			props[p] = map[string]any{}
-		}
-
-		tools[i] = map[string]any{
-			"type": "function",
-			"function": map[string]any{
-				"name":        t.Name,
-				"description": t.Desc,
-				"parameters": map[string]any{
-					"type":                 "object",
-					"properties":           props,
-					"required":             t.Required,
-					"additionalProperties": false,
-				},
-				"strict": false,
-			},
-		}
+	var tool map[string]any
+	if err := json.Unmarshal(requiredExecuteToolJSON, &tool); err != nil {
+		panic("opencode: invalid required execute tool definition: " + err.Error())
 	}
 
-	return tools
+	return []map[string]any{tool}
 }
 
 // NewSessionID returns the session header value. The gateway validates its
@@ -125,6 +72,7 @@ func newTraceIDs() (string, string, string) {
 
 func SetHeaders(header http.Header, sessionID, requestID, orgID string) {
 	header.Set("User-Agent", UserAgent)
+	header.Set("Accept", "text/event-stream")
 	header.Set("x-opencode-session", sessionID)
 	// Alternate spellings of the session header seen on the wire; the
 	// gateway keys off whichever it knows and ignores the rest.
