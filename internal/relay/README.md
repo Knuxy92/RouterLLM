@@ -63,10 +63,12 @@ models`. Same 429 status, different body: the body style tells you whether
 the request was flagged (transport/shape) or the account's free quota is gone.
 
 The relay only clears the transport-level gate. The request-level structural gate —
-a tools[] array that does not look like the real CLI's — is handled by the
-representative-tool mode (`OPENCODE_REP_TOOLS=1`, see
-`../services/rep_tools_README.md`). From datacenter IPs a passing request usually
-needs both flags on.
+requiring the real Code Mode `execute` tool definition and `<env>` harness
+prompt — is handled by the required-tool injection (`internal/opencode`,
+see `../services/rep_tools_README.md`; optional `OPENCODE_REP_TOOLS=1` collapses
+large client tool surfaces into a `call_tools` wrapper beside real
+`execute`). From datacenter IPs a passing request usually needs both the relay
+and the harness prompt configured.
 
 
 ## Known limits

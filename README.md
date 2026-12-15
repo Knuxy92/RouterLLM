@@ -40,8 +40,8 @@ OpenCode needs no API key: run `routerllm --opencode-login` (same for
 `--cline-login`, `--codex-login`, `--alysis-login`, `--workbuddy-login`, and
 `--kilo-login`) to create the account file before starting.
 
-OpenCode also runs with no login at all: set  on the
-provider (or  to try anonymous first and fall back to the login
+OpenCode also runs with no login at all: set `opencode_auth: anonymous` on the
+provider (or `opencode_auth: bolt` to try anonymous first and fall back to the login
 accounts). Anonymous traffic is only accepted over the Bun TLS relay, so
 `OPENCODE_TLS_RELAY=1` is required — the proxy refuses to start otherwise. Anonymous traffic only serves the `-free` model ids (a paid model id answers 401).
 
@@ -369,7 +369,7 @@ Route defaults stay canonical (`reasoning_effort`, `enable_thinking`, `thinking_
 | `ROUTERLLM_ADMIN_TLS_PORT` | —              | Serve the admin console over HTTPS on this port; main port drops `/admin` |
 | `ROUTERLLM_ADMIN_TLS_CERT` / `_KEY` | auto  | TLS cert/key paths; self-signed pair generated beside the config when missing |
 | `OPENCODE_TLS_RELAY`     | off              | `1` routes style:opencode providers through a Bun TLS-relay child (transport-level client gate); see `internal/relay/README.md` |
-| `OPENCODE_REP_TOOLS`     | off              | `1` collapses a large native tool surface into a catalog + one `execute` tool (structural tool gate); see `internal/services/rep_tools_README.md` |
+| `OPENCODE_REP_TOOLS`     | off              | `1` collapses a large native tool surface into a catalog + one `call_tools` wrapper beside the required Code Mode `execute` tool (structural tool gate); see `internal/services/rep_tools_README.md` |
 | Provider API keys        | —                | `*_API_KEY` vars per your config      |
 
 `.env` files are loaded automatically (real env vars take precedence).
