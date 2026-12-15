@@ -59,7 +59,7 @@ func TestForwardOpenCodeRepToolsKeepsLiveContent(t *testing.T) {
 		// Content and a buffered execute fragment share one frame.
 		frames := []string{
 			`{"choices":[{"index":0,"delta":{"content":"calling "}}]}`,
-			`{"choices":[{"index":0,"delta":{"content":"now ","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"execute","arguments":"{\"tool\":\"srv_alpha__list\",\"arguments\":{\"path\":\".\"}}"}}]}}]}`,
+			`{"choices":[{"index":0,"delta":{"content":"now ","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"call_tools","arguments":"{\"tool\":\"srv_alpha__list\",\"arguments\":{\"path\":\".\"}}"}}]}}]}`,
 			`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
 		}
 		writeSSEFrames(w, frames)
@@ -91,7 +91,7 @@ func TestForwardOpenCodeRepToolsKeepsLiveContent(t *testing.T) {
 func TestRepRestoreBufferedUnwraps(t *testing.T) {
 	result := &model.ChatCompletionResponse{Choices: []model.Choice{{
 		Message: model.Message{ToolCalls: []model.ToolCall{
-			{Index: 0, ID: "c1", Function: model.ToolCallFunction{Name: "execute", Arguments: `{"tool":"srv_alpha__list","arguments":{"path":"."}}`}},
+			{Index: 0, ID: "c1", Function: model.ToolCallFunction{Name: "call_tools", Arguments: `{"tool":"srv_alpha__list","arguments":{"path":"."}}`}},
 			{Index: 1, ID: "c2", Function: model.ToolCallFunction{Name: "execute", Arguments: `{"code":"x"}`}},
 			{Index: 2, ID: "c3", Function: model.ToolCallFunction{Name: "native_tool", Arguments: `{}`}},
 		}},
@@ -129,7 +129,7 @@ func TestForwardOpenCodeRepToolsKeepsFinishReasonFoldedWithLastFragment(t *testi
 			return
 		}
 		frames := []string{
-			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"execute","arguments":"{\"tool\":\"srv_alpha__list\",\"arg"}}]}}]}`,
+			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"call_tools","arguments":"{\"tool\":\"srv_alpha__list\",\"arg"}}]}}]}`,
 			`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"uments\":{\"path\":\".\"}}"}}]},"finish_reason":"tool_calls"}]}`,
 			`{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}`,
 		}

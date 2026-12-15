@@ -851,7 +851,7 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 				}
 			}
 
-			if (pv.Style == "cline" || pv.Style == "codex" || pv.Style == "opencode" || pv.Style == "workbuddy") && r2.StatusCode == http.StatusUnauthorized && !refreshed {
+			if (pv.Style == "cline" || pv.Style == "codex" || pv.Style == "opencode" || pv.Style == "workbuddy") && r2.StatusCode == http.StatusUnauthorized && !refreshed && !(pv.Style == "opencode" && key == opencodeAnonKey) {
 				eb := ReadErrorBody(r2.Body)
 				r2.Body.Close()
 				p.logResp(fmt.Sprintf("%s token stale via %s, refreshing", pv.Style, pv.Name), r2, eb)

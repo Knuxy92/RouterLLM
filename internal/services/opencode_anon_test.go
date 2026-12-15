@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"net/http"
@@ -75,8 +76,44 @@ func anonChatBody() map[string]any {
 	}
 }
 
+func assertRealCodeExecuteTool(t *testing.T, tools []any) {
+	t.Helper()
+
+	found := false
+	for _, entry := range tools {
+		tm, _ := entry.(map[string]any)
+		fn, _ := tm["function"].(map[string]any)
+		name, _ := fn["name"].(string)
+		switch name {
+		case "edit", "read", "shell", "write":
+			t.Errorf("legacy placeholder tool %q must not be sent upstream", name)
+		case "execute":
+			found = true
+			desc, _ := fn["description"].(string)
+			if !strings.HasPrefix(desc, "Run JavaScript in a confined Code Mode runtime to work with files and data, script tool calls and HTTP requests, and compose results.") {
+				t.Errorf("execute description = %q, want the real Code Mode definition", desc)
+			}
+			params, _ := fn["parameters"].(map[string]any)
+			props, _ := params["properties"].(map[string]any)
+			for _, p := range []string{"code", "timeout", "background"} {
+				if _, ok := props[p]; !ok {
+					t.Errorf("execute parameters missing property %q: %v", p, props)
+				}
+			}
+			req, _ := params["required"].([]any)
+			if len(req) != 1 || req[0] != "code" {
+				t.Errorf("execute required = %v, want [code]", params["required"])
+			}
+		}
+	}
+	if !found {
+		t.Errorf("real Code Mode execute tool missing from upstream tools: %v", tools)
+	}
+}
+
 func TestForwardOpencodeAnonymousSendsPublicKey(t *testing.T) {
 	tokenExchangeHits := 0
+	var upstreamBody map[string]any
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/auth/device/token") {
 			tokenExchangeHits++
@@ -84,6 +121,9 @@ func TestForwardOpencodeAnonymousSendsPublicKey(t *testing.T) {
 			return
 		}
 		assertAnonOpenCodeHeaders(t, r)
+		if err := json.NewDecoder(r.Body).Decode(&upstreamBody); err != nil {
+			t.Errorf("body decode: %v", err)
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	}))
@@ -91,6 +131,7 @@ func TestForwardOpencodeAnonymousSendsPublicKey(t *testing.T) {
 
 	proxy := NewProxy(opencodeAnonRegistry(upstream, "anonymous"), upstream.Client(),
 		log.New(io.Discard, "", 0), false, false, false, false, nil, "")
+	proxy.SetOpencodeSystemPrompt("<env>\nWorking directory: ?\n</env>")
 	resp, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
 		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")),
 		anonChatBody())
@@ -104,6 +145,15 @@ func TestForwardOpencodeAnonymousSendsPublicKey(t *testing.T) {
 	}
 	if tokenExchangeHits != 0 {
 		t.Fatalf("token exchange hit %d times, want 0", tokenExchangeHits)
+	}
+	tools, _ := upstreamBody["tools"].([]any)
+	assertRealCodeExecuteTool(t, tools)
+	msgs, _ := upstreamBody["messages"].([]any)
+	if len(msgs) < 2 {
+		t.Fatalf("messages = %v, want the harness prompt + user turn", upstreamBody["messages"])
+	}
+	if first, _ := msgs[0].(map[string]any); first["role"] != "system" || !strings.Contains(first["content"].(string), "<env>") {
+		t.Errorf("first message = %v, want the configured harness prompt leading", msgs[0])
 	}
 }
 
@@ -192,6 +242,107 @@ func TestForwardOpencodeAnonymousOnlySurfaces429(t *testing.T) {
 	}
 	if proxy.anonGateFor("oc-anon").allowed(time.Now()) {
 		t.Fatal("gate must be tripped after the anonymous 429")
+	}
+}
+
+func TestForwardOpencodeAnonymous401TripsGateWithoutRefresh(t *testing.T) {
+	anonHits := 0
+	exchangeHits := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/auth/device/token") {
+			exchangeHits++
+			return
+		}
+		anonHits++
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"AuthError","message":"Missing API key"}}`)
+	}))
+	defer upstream.Close()
+
+	proxy := newOpencodeAnonProxy(t, upstream, opencodeAnonRegistry(upstream, "anonymous"))
+	resp, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
+		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")),
+		anonChatBody())
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("forward unexpectedly succeeded on an anonymous 401")
+	}
+	if anonHits != 1 {
+		t.Fatalf("anonymous hits = %d, want 1 (a 401 must not burn the token-refresh retry)", anonHits)
+	}
+	if exchangeHits != 0 {
+		t.Fatalf("token exchange hits = %d, want 0", exchangeHits)
+	}
+	if proxy.anonGateFor("oc-anon").allowed(time.Now()) {
+		t.Fatal("gate must be tripped after the anonymous 401")
+	}
+}
+
+func TestForwardOpencodeAnonymousWithRepToolsKeepsRealExecute(t *testing.T) {
+	t.Setenv("OPENCODE_REP_TOOLS", "1")
+
+	var upstreamBody map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/auth/device/token") {
+			t.Errorf("anonymous mode must never hit the Console token exchange")
+			return
+		}
+		assertAnonOpenCodeHeaders(t, r)
+		if err := json.NewDecoder(r.Body).Decode(&upstreamBody); err != nil {
+			t.Errorf("body decode: %v", err)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	proxy := NewProxy(opencodeAnonRegistry(upstream, "anonymous"), upstream.Client(),
+		log.New(io.Discard, "", 0), false, false, false, false, nil, "")
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
+		`{"model":"oc-anon/m","stream":true,"messages":[{"role":"user","content":"go"}],"tools":[{"type":"function","function":{"name":"srv_alpha__list","parameters":{"type":"object"}}}]}`))
+	w := httptest.NewRecorder()
+
+	proxy.Forward("/v1/chat/completions", w, req)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
+	}
+	tools, _ := upstreamBody["tools"].([]any)
+	assertRealCodeExecuteTool(t, tools)
+
+	names := map[string]bool{}
+	for _, entry := range tools {
+		if tm, ok := entry.(map[string]any); ok {
+			if fn, ok := tm["function"].(map[string]any); ok {
+				if name, _ := fn["name"].(string); name != "" {
+					names[name] = true
+				}
+			}
+		}
+	}
+	if !names[repToolName] {
+		t.Errorf("representative wrapper %q missing from upstream tools: %v", repToolName, names)
+	}
+	if names["srv_alpha__list"] {
+		t.Errorf("client tool declaration should be collapsed into the catalog: %v", names)
+	}
+
+	var catalog string
+	for _, entry := range upstreamBody["messages"].([]any) {
+		msg, _ := entry.(map[string]any)
+		if content, _ := msg["content"].(string); strings.Contains(content, "## Tool catalog") {
+			catalog = content
+		}
+	}
+	if !strings.Contains(catalog, "srv_alpha__list") || !strings.Contains(catalog, repToolName) {
+		t.Errorf("catalog missing from system messages or wrapper name absent: %q", catalog)
+	}
+	if !strings.Contains(w.Body.String(), "done") {
+		t.Errorf("client lost the answer: %s", w.Body.String())
 	}
 }
 

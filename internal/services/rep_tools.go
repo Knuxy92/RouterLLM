@@ -18,10 +18,14 @@ import (
 // exposing its MCP servers directly (tens or hundreds of declarations) draws
 // a soft 429 FreeUsageLimitError. Lab-verified fix: collapse the client's
 // declarations into a text catalog inside the system prompt and expose ONE
-// representative `execute` tool whose arguments are predictable JSON
-// ({"tool", "arguments"}). The model calls the representative; the response
-// side maps each call back to the client's native tool name, so any
-// OpenAI-compatible client works unchanged.
+// representative `call_tools` wrapper whose arguments are predictable JSON
+// ({"tool", "arguments"}). The model calls the wrapper; the response side maps
+// each call back to the client's native tool name, so any OpenAI-compatible
+// client works unchanged.
+//
+// The wrapper is named `call_tools` (not `execute`): the gateway also
+// requires its real Code Mode `execute` definition in tools[], injected by
+// injectMissingTools, so the two names coexist.
 //
 // The transform is stateless in both directions: the catalog name IS the
 // client's native name (verbatim), and history is re-collapsed on every
@@ -38,13 +42,14 @@ func repToolsEnabled() bool {
 	return os.Getenv(envRepTools) == "1"
 }
 
-// repToolName is the representative tool's name: the whitelisted CLI name the
-// gateway's structural gate expects, carrying OUR schema.
-const repToolName = "execute"
+// repToolName is the representative wrapper's name. It deliberately differs
+// from "execute": the gateway requires the real Code Mode `execute` tool
+// definition, so the wrapper lives beside it under this name.
+const repToolName = "call_tools"
 
-// repToolDef renders the representative tool in chat shape. injectMissingTools
-// appends the four required CLI definitions next to it, giving the request a
-// CLI-like pack — lab probe: rep + edit/read/shell/write passes the gate.
+// repToolDef renders the representative wrapper in chat shape.
+// injectMissingTools appends the real Code Mode `execute` definition next to
+// it (lab probe: wrapper + real execute passes the gate).
 func repToolDef() map[string]any {
 	return map[string]any{
 		"type": "function",
@@ -82,9 +87,11 @@ func collapseRepTools(body map[string]any) (int, bool) {
 		return 0, false
 	}
 	// A client that already speaks Code Mode sends its own execute tool; leave
-	// its whole request in the CLI's native shape.
+	// its whole request in the CLI's native shape. A client already carrying
+	// the wrapper name is likewise left alone.
 	for _, entry := range tools {
-		if name, ok := toolComparableName(entry); ok && strings.EqualFold(name, repToolName) {
+		if name, ok := toolComparableName(entry); ok &&
+			(strings.EqualFold(name, repToolName) || strings.EqualFold(name, "execute")) {
 			return 0, false
 		}
 	}
@@ -199,13 +206,13 @@ func buildRepCatalog(tools []any) string {
 	b.WriteString(`
 ## Calling tools
 
-Every catalog tool is called through the single ` + "`execute`" + ` tool with JSON arguments:
+Every catalog tool is called through the single ` + "`" + repToolName + "`" + ` tool with JSON arguments:
 
     {"tool": "<catalog name>", "arguments": { ... }}
 
-One ` + "`execute`" + ` call per tool call. To run several tools in parallel, return several
-` + "`execute`" + ` tool calls in the same response. Only tools listed in the Tool catalog are
-callable — every other tool definition in this request is a placeholder; never call it.`)
+One ` + "`" + repToolName + "`" + ` call per tool call. To run several tools in parallel, return several
+` + "`" + repToolName + "`" + ` tool calls in the same response. Only tools listed in the Tool catalog are
+callable — every other tool definition in this request is a placeholder; never call it, including the ` + "`execute`" + ` tool.`)
 
 	return b.String()
 }

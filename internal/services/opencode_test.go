@@ -35,7 +35,7 @@ func opencodeTestRegistryWithStyleCall(upstream *httptest.Server, styleCall stri
 
 // openCodeCollidingTool is a client tool name that is also in the gateway's
 // required set, so it exercises the rename-and-restore path.
-const openCodeCollidingTool = "edit"
+const openCodeCollidingTool = "execute"
 
 // openCodeSanitizedTool computes the deterministic renamed form openCodeCollidingTool
 // receives on an opencode leg.
@@ -74,6 +74,9 @@ func assertOpenCodeIdentity(t *testing.T, r *http.Request) {
 	}
 	if got := r.Header.Get("x-opencode-client"); got != "cli" {
 		t.Errorf("x-opencode-client = %q, want cli", got)
+	}
+	if got := r.Header.Get("Accept"); got != "text/event-stream" {
+		t.Errorf("Accept = %q, want text/event-stream (matches the CLI wire shape)", got)
 	}
 	if got := r.Header.Get("x-api-key"); got != "" {
 		t.Errorf("x-api-key = %q, want empty (opencode auth is Bearer-only)", got)

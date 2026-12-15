@@ -157,13 +157,13 @@ func repCollapsesUpstream(t *testing.T, body map[string]any) {
 	t.Helper()
 
 	names := repUpstreamToolNames(t, body)
-	for _, want := range []string{"execute", "edit", "read", "shell", "write"} {
+	for _, want := range []string{repToolName, "execute"} {
 		if !names[want] {
 			t.Errorf("upstream tool %q missing; names = %v", want, names)
 		}
 	}
-	if len(names) != 5 {
-		t.Errorf("upstream tools = %v, want the representative + required pack", names)
+	if len(names) != 2 {
+		t.Errorf("upstream tools = %v, want the wrapper %q + real required execute", names, repToolName)
 	}
 
 	msgs, _ := body["messages"].([]any)
@@ -184,8 +184,8 @@ func repCollapsesUpstream(t *testing.T, body map[string]any) {
 
 	assistant := msgs[2].(map[string]any)
 	fn := assistant["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)
-	if name, _ := fn["name"].(string); name != "execute" {
-		t.Errorf("upstream history call name = %q, want execute", name)
+	if name, _ := fn["name"].(string); name != repToolName {
+		t.Errorf("upstream history call name = %q, want %s", name, repToolName)
 	}
 	var wrapper struct {
 		Tool string `json:"tool"`
@@ -248,8 +248,11 @@ func TestForwardOpenCodeRepToolsOffKeepsNativeDeclarations(t *testing.T) {
 		if !names["srv_alpha__list"] {
 			t.Errorf("native declaration must survive with the mode off; names = %v", names)
 		}
-		if names["execute"] {
-			t.Errorf("representative tool must not appear with the mode off; names = %v", names)
+		if names[repToolName] {
+			t.Errorf("representative wrapper must not appear with the mode off; names = %v", names)
+		}
+		if !names["execute"] {
+			t.Errorf("required real execute tool must still be injected; names = %v", names)
 		}
 
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -277,10 +280,10 @@ func TestForwardOpenCodeRepToolsOffKeepsNativeDeclarations(t *testing.T) {
 // fragments — the native name only exists inside the completed arguments JSON.
 func repFragmentStream(w http.ResponseWriter) {
 	frames := []string{
-		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"execute","arguments":""}}]}}]}`,
+		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"call_tools","arguments":""}}]}}]}`,
 		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"tool\":\"srv_alpha__list\",\"arg"}}]}}]}`,
 		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"uments\":{\"path\":\".\"}}"}}]}}]}`,
-		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c2","type":"function","function":{"name":"execute","arguments":"{\"tool\":\"srv_beta__read\",\"arguments\":{\"path\":\"a.txt\"}}"}}]}}]}`,
+		`{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"c2","type":"function","function":{"name":"call_tools","arguments":"{\"tool\":\"srv_beta__read\",\"arguments\":{\"path\":\"a.txt\"}}"}}]}}]}`,
 		`{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -378,7 +381,7 @@ func TestForwardOpenCodeRepToolsRestoresStream(t *testing.T) {
 		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
 	}
 	body := w.Body.String()
-	if strings.Contains(body, `"execute"`) {
+	if strings.Contains(body, `"`+repToolName+`"`) {
 		t.Errorf("client must not see the representative name:\n%s", body)
 	}
 	if !strings.Contains(body, "data: [DONE]") {
