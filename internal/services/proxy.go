@@ -78,8 +78,6 @@ type Proxy struct {
 	quotaMu              sync.Mutex
 	quotas               map[string]map[string]quota.Snapshot
 	telemetry            atomic.Pointer[telemetry.Store]
-	// anonGates holds one bolt-mode gate per provider name (proxy_opencode_anon.go).
-	anonGates sync.Map
 	// warpMu guards warpRotator; rotations are rare, so a mutex beats
 	// atomics here and keeps the interface type usable.
 	warpMu      sync.Mutex

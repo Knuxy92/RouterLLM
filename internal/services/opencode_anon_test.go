@@ -193,12 +193,9 @@ func TestForwardOpencodeBoltFallsBackToLogin(t *testing.T) {
 	if anonHits != 1 {
 		t.Fatalf("anonymous hits = %d, want 1", anonHits)
 	}
-	if proxy.anonGateFor("oc-anon").allowed(time.Now()) {
-		t.Fatal("gate must be tripped after the anonymous 429")
-	}
-
-	// Second request inside the cooldown: anonymous is skipped entirely and
-	// the login pool serves directly.
+	// Second request: there is no local gate, so anonymous is tried again
+	// (and refused again) before the login pool serves. The gateway, not a
+	// cached verdict, decides every attempt.
 	resp2, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
 		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")),
 		anonChatBody())
@@ -210,17 +207,19 @@ func TestForwardOpencodeBoltFallsBackToLogin(t *testing.T) {
 	if resp2.StatusCode != http.StatusOK {
 		t.Fatalf("second status = %d, want 200", resp2.StatusCode)
 	}
-	if anonHits != 1 {
-		t.Fatalf("anonymous hits = %d after the trip, want it frozen at 1", anonHits)
+	if anonHits != 2 {
+		t.Fatalf("anonymous hits = %d after two sends, want 2 (one fresh attempt per request)", anonHits)
 	}
 }
 
 func TestForwardOpencodeAnonymousOnlySurfaces429(t *testing.T) {
+	anonHits := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/auth/device/token") {
 			t.Errorf("anonymous-only mode must never hit the Console token exchange")
 			return
 		}
+		anonHits++
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached"}}`)
 	}))
@@ -240,12 +239,27 @@ func TestForwardOpencodeAnonymousOnlySurfaces429(t *testing.T) {
 	if resp != nil {
 		defer resp.Body.Close()
 	}
-	if proxy.anonGateFor("oc-anon").allowed(time.Now()) {
-		t.Fatal("gate must be tripped after the anonymous 429")
+	if anonHits != 1 {
+		t.Fatalf("anonymous hits = %d, want 1", anonHits)
+	}
+
+	// No local gate caches the refusal: the next send reaches the upstream
+	// again instead of failing locally without a network attempt.
+	resp2, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
+		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")),
+		anonChatBody())
+	if err == nil {
+		if resp2 != nil {
+			resp2.Body.Close()
+		}
+		t.Fatal("second forward unexpectedly succeeded on a persistent anonymous 429")
+	}
+	if anonHits != 2 {
+		t.Fatalf("anonymous hits = %d after two sends, want 2", anonHits)
 	}
 }
 
-func TestForwardOpencodeAnonymous401TripsGateWithoutRefresh(t *testing.T) {
+func TestForwardOpencodeAnonymous401NoGateNoRefresh(t *testing.T) {
 	anonHits := 0
 	exchangeHits := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -275,8 +289,22 @@ func TestForwardOpencodeAnonymous401TripsGateWithoutRefresh(t *testing.T) {
 	if exchangeHits != 0 {
 		t.Fatalf("token exchange hits = %d, want 0", exchangeHits)
 	}
-	if proxy.anonGateFor("oc-anon").allowed(time.Now()) {
-		t.Fatal("gate must be tripped after the anonymous 401")
+	// A 401 is not cached either: the next send makes a fresh anonymous
+	// attempt (still without any Console exchange).
+	resp2, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
+		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")),
+		anonChatBody())
+	if resp2 != nil {
+		resp2.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("second forward unexpectedly succeeded on an anonymous 401")
+	}
+	if anonHits != 2 {
+		t.Fatalf("anonymous hits = %d after two sends, want 2", anonHits)
+	}
+	if exchangeHits != 0 {
+		t.Fatalf("token exchange hits = %d, want 0", exchangeHits)
 	}
 }
 
@@ -343,22 +371,6 @@ func TestForwardOpencodeAnonymousWithRepToolsKeepsRealExecute(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), "done") {
 		t.Errorf("client lost the answer: %s", w.Body.String())
-	}
-}
-
-func TestAnonGateReopensAfterCooldown(t *testing.T) {
-	var gate anonGate
-	now := time.Now()
-	if !gate.allowed(now) {
-		t.Fatal("fresh gate must allow")
-	}
-
-	gate.trip(now, 30*time.Millisecond)
-	if gate.allowed(now) {
-		t.Fatal("tripped gate must block")
-	}
-	if !gate.allowed(now.Add(40 * time.Millisecond)) {
-		t.Fatal("gate must reopen after the cooldown")
 	}
 }
 

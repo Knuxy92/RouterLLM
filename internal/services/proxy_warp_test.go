@@ -8,7 +8,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"routerllm/internal/warp"
 )
@@ -101,7 +100,24 @@ func TestOpencode429WithoutRotationKeepsOldBehaviour(t *testing.T) {
 	if rotator.rotated != 1 {
 		t.Fatalf("rotation attempts = %d, want 1", rotator.rotated)
 	}
-	if proxy.anonGateFor("oc-anon").allowed(time.Now()) {
-		t.Fatal("anonymous gate must still trip when rotation fails")
+	// Rotation failure is not cached either: the next send reaches the
+	// upstream again (one rotation attempt per send).
+	resp2, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
+		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")),
+		anonChatBody())
+	if err == nil {
+		if resp2 != nil {
+			resp2.Body.Close()
+		}
+		t.Fatal("second ForwardRaw succeeded although the bucket never changed")
+	}
+	if resp2 != nil {
+		resp2.Body.Close()
+	}
+	if attempts != 2 {
+		t.Fatalf("upstream attempts = %d after two sends, want 2 (no local gate)", attempts)
+	}
+	if rotator.rotated != 2 {
+		t.Fatalf("rotation attempts = %d after two sends, want 2", rotator.rotated)
 	}
 }

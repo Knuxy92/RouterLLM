@@ -641,8 +641,9 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 
 	maxAttempts := pv.Keys.AliveCount()
 	// Anonymous modes run one attempt on the placeholder credential ahead of
-	// (or instead of) the pool; a tripped bolt gate goes straight to login.
-	anonAttempt := pv.OpencodeAnon() && p.anonGateFor(pv.Name).allowed(time.Now())
+	// (or instead of) the pool, on every request — no local gate caches a
+	// refusal, so the gateway decides each attempt afresh.
+	anonAttempt := pv.OpencodeAnon()
 	if anonAttempt {
 		maxAttempts++
 	}
@@ -869,8 +870,8 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 				if key == opencodeAnonKey {
 					// The gateway refused the anonymous identity itself: bolt
 					// falls through to the login pool, anonymous-only ends here.
-					p.anonGateFor(pv.Name).trip(time.Now(), anonCooldown)
-					p.log.Printf("opencode anonymous rejected via %s (%d) — cooling down anonymous for %v", pv.Name, r2.StatusCode, anonCooldown)
+					// Nothing is cached — the next request tries again.
+					p.log.Printf("opencode anonymous rejected via %s (%d)", pv.Name, r2.StatusCode)
 				}
 				if pv.Style == "kilo" {
 					// Kilo tokens never rotate, so a dead key means the
@@ -916,10 +917,10 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 					continue
 				}
 				if key == opencodeAnonKey {
-					// Anonymous door shut: bolt falls through to the login
+					// Anonymous bucket spent: bolt falls through to the login
 					// pool, anonymous-only returns the exhaustion upstream.
-					p.anonGateFor(pv.Name).trip(time.Now(), anonCooldown)
-					p.logResp(fmt.Sprintf("opencode anonymous usage-limited via %s, cooling down anonymous for %v", pv.Name, anonCooldown), r2, eb)
+					// Nothing is cached — the next request tries again.
+					p.logResp(fmt.Sprintf("opencode anonymous usage-limited via %s", pv.Name), r2, eb)
 					lastStatus = r2.StatusCode
 					lastErrBody = eb
 					break
