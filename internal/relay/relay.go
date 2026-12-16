@@ -155,6 +155,24 @@ func relayBin() string {
 	return "bun"
 }
 
+var bunVersionCache sync.Map // string -> string
+
+func bunVersion(bin string) string {
+	if v, ok := bunVersionCache.Load(bin); ok {
+		return v.(string)
+	}
+	v := "unknown"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, bin, "--version").Output(); err == nil {
+		if s := strings.TrimSpace(string(out)); s != "" {
+			v = s
+		}
+	}
+	bunVersionCache.Store(bin, v)
+	return v
+}
+
 // SetEgressProxy gives every relay child an HTTPS_PROXY/HTTP_PROXY pair.
 // Changing it stops children spawned under the old proxy, so their tunnel
 // cannot keep using a replaced address.
@@ -494,6 +512,12 @@ func (m *Manager) startProc(p *proc) error {
 		logFile.Close()
 		supCancel()
 		return fmt.Errorf("spawn %s: %w", relayBin(), err)
+	}
+	bin := relayBin()
+	ver := bunVersion(bin)
+	m.log.Printf("opencode relay: using bun %s (%s) -> %s", ver, bin, p.upstream)
+	if ver != "1.4.4" {
+		m.log.Printf("opencode relay: WARN bun %s != 1.4.4; gateway verdict is only proven for 1.4.4", ver)
 	}
 
 	if err := m.waitHealth(p, p.supCtx); err != nil {
