@@ -258,17 +258,16 @@ func clientOpenCodeIdentity(r *http.Request) (string, opencode.ClientIdentity) {
 		identity.ParentSessionID = v
 	}
 	if sessionID == "" {
-		// No genuine identity: fall back to the operator-configured synthetic
-		// affinity (a session the gateway already knows). A freshly invented
-		// affinity can never register through reshaped bodies and draws a
-		// soft 429 on every egress bucket, so synthetic clients share the
-		// configured one instead of minting a new session per send.
-		if aff := strings.TrimSpace(os.Getenv("OPENCODE_SYNTHETIC_AFFINITY")); strings.HasPrefix(aff, "ses_") {
-			sessionID = aff
-			identity.SessionAffinity = aff
-			if proj := strings.TrimSpace(os.Getenv("OPENCODE_SYNTHETIC_PROJECT")); proj != "" {
-				identity.Project = proj
-			}
+		// No client identity: mint a fresh session per request and reuse the
+		// operator-configured project (OPENCODE_SYNTHETIC_PROJECT). Pinning
+		// one session exhausts its quota within a single request (429 in
+		// ~475ms), while a fresh session registers on its first call as long
+		// as the body keeps the gateway's native shape (genuineOpenCodeClient
+		// keys off the project being set).
+		sessionID = opencode.NewSessionID()
+		identity.SessionAffinity = sessionID
+		if proj := strings.TrimSpace(os.Getenv("OPENCODE_SYNTHETIC_PROJECT")); proj != "" {
+			identity.Project = proj
 		}
 	}
 

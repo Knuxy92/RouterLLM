@@ -200,12 +200,16 @@ func TestClientOpenCodeIdentityPreservesGenuineClient(t *testing.T) {
 }
 
 func TestClientOpenCodeIdentitySyntheticAffinityFallback(t *testing.T) {
-	t.Setenv("OPENCODE_SYNTHETIC_AFFINITY", "ses_d81690c46ffeD7e7LiYOHdG2FW")
 	t.Setenv("OPENCODE_SYNTHETIC_PROJECT", "5b421844b9280da8a739adf4b521925cfb82d975")
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(""))
 	sessionID, identity := clientOpenCodeIdentity(req)
-	if sessionID != "ses_d81690c46ffeD7e7LiYOHdG2FW" || identity.SessionAffinity != sessionID || identity.Project != "5b421844b9280da8a739adf4b521925cfb82d975" {
-		t.Fatalf("synthetic fallback = %q %+v, want configured affinity/project", sessionID, identity)
+	if !strings.HasPrefix(sessionID, "ses_") || identity.SessionAffinity != sessionID || identity.Project != "5b421844b9280da8a739adf4b521925cfb82d975" {
+		t.Fatalf("synthetic fallback = %q %+v, want fresh ses_ session with configured project", sessionID, identity)
+	}
+	// Each identity-less request gets a fresh session, never a shared one.
+	sessionID2, _ := clientOpenCodeIdentity(req)
+	if sessionID2 == sessionID {
+		t.Fatalf("expected a fresh session per request, got %q twice", sessionID)
 	}
 	// Genuine client identity still wins over the synthetic fallback.
 	req.Header.Set("X-Opencode-Session-Id", "ses_d820edd22ffdv1ii2r1NQymyfz")
