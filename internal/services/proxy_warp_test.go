@@ -173,4 +173,13 @@ func TestClientOpenCodeIdentityIdentityLessDefaults(t *testing.T) {
 	if sessionID != "ses_d820edd22ffdv1ii2r1NQymyfz" || identity.Project != "9cb33c08a1f53d81899c5c7333ad5e7d60d8b919" {
 		t.Fatalf("genuine identity not preserved: %q %+v", sessionID, identity)
 	}
+	// With the stable pair configured, identity-less requests reuse it
+	// instead of minting a fresh session per send.
+	t.Setenv("OPENCODE_SYNTHETIC_AFFINITY", "ses_d81add3a9ffe6Fo2EQbe30VU6X")
+	t.Setenv("OPENCODE_SYNTHETIC_PROJECT", "3244c7fd0e21f6c30b147c75d4aec0cccc36ec68")
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(""))
+	sessionID, identity = clientOpenCodeIdentity(req)
+	if sessionID != "ses_d81add3a9ffe6Fo2EQbe30VU6X" || identity.SessionAffinity != sessionID || identity.Project != "3244c7fd0e21f6c30b147c75d4aec0cccc36ec68" {
+		t.Fatalf("configured stable pair not applied: %q %+v", sessionID, identity)
+	}
 }

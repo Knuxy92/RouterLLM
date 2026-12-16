@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 
 	"routerllm/internal/adapter"
@@ -115,6 +116,7 @@ func (p *Proxy) translateOpenCodeRoute(route provider.Route, path string, routeB
 		// Native Responses passthrough: model swap plus the execute tool
 		// the gateway gate requires, in flat Responses shape.
 		ensureOpenCodeExecuteResponses(routeBody)
+		routeBody["stream"] = true
 		routeBody["model"] = route.ModelName
 		reqBody, err := json.Marshal(routeBody)
 
@@ -122,6 +124,7 @@ func (p *Proxy) translateOpenCodeRoute(route provider.Route, path string, routeB
 	}
 
 	ensureOpenCodeExecute(routeBody)
+	routeBody["stream"] = true
 
 	return adapter.TranslateResponsesRequest(routeBody, route.ModelName)
 }
@@ -177,6 +180,21 @@ func clientOpenCodeIdentity(r *http.Request) (string, opencode.ClientIdentity) {
 	}
 	if v := strings.TrimSpace(r.Header.Get("X-Opencode-Parent-Session-Id")); strings.HasPrefix(v, "ses_") {
 		identity.ParentSessionID = v
+	}
+	if sessionID == "" && identity.SessionAffinity == "" {
+		// Identity-less clients (custom Go agents) share one stable,
+		// already-registered session/project pair when configured: a fresh
+		// synthetic session per send passes for small bodies but the
+		// gateway soft-rejects it for long-history bodies (matrix-tested
+		// 2026-12-16: same long body 200 with the capture pair, 429 with
+		// fresh ids), while the registered pair passes at any size.
+		if aff := strings.TrimSpace(os.Getenv("OPENCODE_SYNTHETIC_AFFINITY")); strings.HasPrefix(aff, "ses_") {
+			sessionID = aff
+			identity.SessionAffinity = aff
+			if identity.Project == "" {
+				identity.Project = strings.TrimSpace(os.Getenv("OPENCODE_SYNTHETIC_PROJECT"))
+			}
+		}
 	}
 	return sessionID, identity
 }

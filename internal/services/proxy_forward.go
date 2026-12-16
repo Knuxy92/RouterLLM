@@ -227,13 +227,15 @@ func (p *Proxy) ForwardRaw(path string, r *http.Request, body map[string]any) (*
 func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path string, routeBody map[string]any) (reqBody []byte, reqPath string, sessionID string, toolNameRestore map[string]string, err error) {
 	// OpenCode legs are passthrough: the gateway scores the request shape
 	// (system prompt, tools, identity), so the body goes upstream exactly as
-	// the client shaped it. The only rewrite is the route model name;
+	// the client shaped it. The only rewrites are the route model name and
+	// stream=true (the gateway soft-rejects long-history bodies without it,
 	// messages/responses legs keep protocol translation only.
 	if pv.Style == "opencode" {
 		switch route.Dialect() {
 		case "chat":
 			p.ensureOpenCodeHarness(routeBody)
 			ensureOpenCodeExecute(routeBody)
+			routeBody["stream"] = true
 			routeBody["model"] = route.ModelName
 			reqBody, err = json.Marshal(routeBody)
 			reqPath = "/v1/chat/completions"
