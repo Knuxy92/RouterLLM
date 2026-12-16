@@ -67,7 +67,10 @@ func (p *Proxy) Forward(path string, w http.ResponseWriter, r *http.Request) {
 // Returns (nil, nil, error) for pre-request failures (model not found,
 // keys exhausted, cancelled).
 func (p *Proxy) ForwardRaw(path string, r *http.Request, body map[string]any) (*http.Response, *provider.Route, map[string]string, error) {
-	p.injectSystemPrompt(body)
+	genuine := genuineOpenCodeClient(r)
+	if !genuine {
+		p.injectSystemPrompt(body)
+	}
 
 	modelName, _ := body["model"].(string)
 
@@ -120,7 +123,7 @@ func (p *Proxy) ForwardRaw(path string, r *http.Request, body map[string]any) (*
 		pv := route.Provider
 		routeBody := cloneBody(body)
 
-		reqBody, reqPath, sessionID, toolNameRestore, err := p.translateRoute(pv, route, path, routeBody)
+		reqBody, reqPath, sessionID, toolNameRestore, err := p.translateRoute(pv, route, path, routeBody, genuine)
 		if err != nil {
 			if !errors.Is(err, errTooManyTools) {
 				err = fmt.Errorf("failed to encode body for %s: %w", pv.Name, err)
@@ -208,8 +211,8 @@ func (p *Proxy) ForwardRaw(path string, r *http.Request, body map[string]any) (*
 // dialect). Shared by ForwardRaw and the admin test runner. The returned
 // reverse map restores sanitized tool names on the way back; it is nil when the
 // leg leaves tool names untouched.
-func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path string, routeBody map[string]any) (reqBody []byte, reqPath string, sessionID string, toolNameRestore map[string]string, err error) {
-	if dedupe := route.DedupeTools || p.dedupeTools.Load(); dedupe || route.SanitizeToolNames {
+func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path string, routeBody map[string]any, genuine bool) (reqBody []byte, reqPath string, sessionID string, toolNameRestore map[string]string, err error) {
+	if dedupe := route.DedupeTools || p.dedupeTools.Load(); !genuine && (dedupe || route.SanitizeToolNames) {
 		restore, dropped := processToolNames(routeBody, dedupe, route.SanitizeToolNames)
 		if dropped > 0 {
 			p.log.Printf("route %s/%s: dropped %d duplicate tool definition(s)", route.ModelName, pv.Name, dropped)
@@ -219,7 +222,7 @@ func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path
 		}
 	}
 
-	if route.ClampToolSchemas || p.clampTools.Load() {
+	if !genuine && (route.ClampToolSchemas || p.clampTools.Load()) {
 		budget := p.schemaDepthBudget()
 		if clamped := clampToolSchemaDepths(routeBody, budget); len(clamped) > 0 {
 			p.log.Printf("route %s/%s: flattened %d tool schema(s) deeper than %d levels: %s", route.ModelName, pv.Name, len(clamped), budget, describeClampedTools(clamped))
@@ -246,7 +249,9 @@ func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path
 		// The gateway also checks the system prompt: only requests carrying
 		// its harness prompt (an <env> block holding "Working directory:")
 		// pass, so the captured harness prompt leads when configured.
-		p.injectOpenCodeSystemPrompt(routeBody)
+		if !genuine {
+			p.injectOpenCodeSystemPrompt(routeBody)
+		}
 
 		// The gateway accepts only "auto"; "none" is honoured further down, once
 		// the required tool set has been injected.
@@ -259,21 +264,23 @@ func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path
 			// Representative-tool mode collapses a large native tool surface
 			// into a catalog + one execute call; a CLI-like request (its own
 			// execute tool) passes through untouched.
-			if repToolsEnabled() && !bodyHasGenuineHarness(routeBody) {
+			if !genuine && repToolsEnabled() && !bodyHasGenuineHarness(routeBody) {
 				if collapsed, ok := collapseRepTools(routeBody); ok {
 					p.log.Printf("route %s/%s: collapsed %d client tool(s) into the representative execute tool", route.ModelName, pv.Name, collapsed)
 				}
 			}
-			restore := renameReservedToolNames(routeBody, openCodeReservedTools)
-			toolNameRestore = mergeToolNameRestore(toolNameRestore, restore)
-			injectMissingTools(routeBody, opencode.RequiredTools())
+			if !genuine {
+				restore := renameReservedToolNames(routeBody, openCodeReservedTools)
+				toolNameRestore = mergeToolNameRestore(toolNameRestore, restore)
+				injectMissingTools(routeBody, opencode.RequiredTools())
+			}
 			// tool_choice "none" passes through as the client sent it. Never
 			// delete the tools key: a request without `tools` draws the
 			// gateway's soft 429 FreeUsageLimitError instead of an answer.
 			routeBody["model"] = route.ModelName
-			if pv.ReasoningStyle == "raw" {
+			if !genuine && pv.ReasoningStyle == "raw" {
 				applyLegacyDefaults(routeBody, route.Defaults)
-			} else {
+			} else if !genuine {
 				if notice := canonicalizeReasoning(routeBody, route.Defaults); notice != "" {
 					p.log.Printf("route %s/%s: %s — ignored", route.ModelName, pv.Name, notice)
 				}

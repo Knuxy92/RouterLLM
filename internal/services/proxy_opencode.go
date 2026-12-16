@@ -260,6 +260,17 @@ func clientOpenCodeIdentity(r *http.Request) (string, opencode.ClientIdentity) {
 	return sessionID, identity
 }
 
+// genuineOpenCodeClient reports whether the inbound request carries a
+// genuine OpenCode client's identity: a stable ses_ session id and a
+// project id. Such clients already speak the gateway's native shape
+// (system prompt, tools, affinity), so their bodies pass through without
+// reshaping; reshaped first requests cannot register a fresh session
+// affinity with the gateway and draw a soft 429 on every egress bucket.
+func genuineOpenCodeClient(r *http.Request) bool {
+	sessionID, identity := clientOpenCodeIdentity(r)
+	return sessionID != "" && identity.Project != ""
+}
+
 // openCodeFreeLimitDefaultWait paces free-limit retries when the gateway
 // sends no usable Retry-After. Real 429s observed live carry ~3600-4300s;
 // the default only governs header-less (e.g. synthetic) responses.
