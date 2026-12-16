@@ -121,6 +121,27 @@ func TestRotateSucceedsOnNewBucket(t *testing.T) {
 	}
 }
 
+func TestRotateConnectsEvenWhenContextCancelled(t *testing.T) {
+	srv := traceServer(t, "2a09:bac5:5757:101e::19b:36", "on")
+	defer srv.Close()
+
+	var calls []string
+	m := newTestManager(srv.URL)
+	m.bucket = "2a09:bac5:5754:2723::"
+	m.run = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		calls = append(calls, strings.Join(args, " "))
+
+		return nil, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	m.Rotate(ctx) // outcome depends on the canceled probe; the reconnect must still run
+	if got := countCalls(calls, "connect"); got == 0 {
+		t.Fatal("connect never ran after disconnect — a cancelled client would strand the tunnel disconnected")
+	}
+}
+
 func TestRotateHonoursCap(t *testing.T) {
 	srv := traceServer(t, "2a09:bac5:5757:101e::19b:36", "on")
 	defer srv.Close()

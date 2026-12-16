@@ -205,27 +205,35 @@ func (m *Manager) Rotate(ctx context.Context) bool {
 	previous := m.bucket
 	m.mu.Unlock()
 
+	// The reconnect sequence runs detached from the caller's context: a
+	// client disconnecting mid-rotation must not strand the tunnel in the
+	// disconnected state between disconnect and connect. Only the verify
+	// probe stays cancellable; by then the tunnel is already back up.
+	detached := context.WithoutCancel(ctx)
 	for attempt := 1; attempt <= m.cfg.VerifyAttempts; attempt++ {
-		if _, err := m.run(ctx, m.cfg.WarpBin, "--accept-tos", "disconnect"); err != nil {
+		if _, err := m.run(detached, m.cfg.WarpBin, "--accept-tos", "disconnect"); err != nil {
 			m.recordErr(fmt.Sprintf("disconnect: %v", err))
 
 			return false
 		}
-		if !m.sleep(ctx, 2*time.Second) {
+		if !m.sleep(detached, 2*time.Second) {
 			return false
 		}
-		if _, err := m.run(ctx, m.cfg.WarpBin, "--accept-tos", "connect"); err != nil {
+		if _, err := m.run(detached, m.cfg.WarpBin, "--accept-tos", "connect"); err != nil {
 			m.recordErr(fmt.Sprintf("connect: %v", err))
 
 			return false
 		}
-		if !m.sleep(ctx, m.cfg.Settle) {
+		if !m.sleep(detached, m.cfg.Settle) {
 			return false
 		}
 
 		bucket, err := m.probe(ctx)
 		if err != nil {
 			m.recordErr(fmt.Sprintf("probe: %v", err))
+			if ctx.Err() != nil {
+				return false
+			}
 			continue
 		}
 		if bucket == previous {
