@@ -208,11 +208,14 @@ function forward(req, bodyBuf) {
       idleTimeout: 120000,
       socket: {
         open(s) {
-          // Write the body in slices and wait for drain when the socket
-          // applies backpressure: a single large write (>64KB) through
-          // Bun.connect stalls until the socket idle timeout kills the
-          // connection before the gateway ever responds (verified on the
-          // notebook: 64KB passes instantly, 131KB dies at exactly 15s).
+          // Write the body in slices, advancing only by the bytes the
+          // socket actually accepted and waiting for drain in between: a
+          // single large write (>64KB) through Bun.connect stalls until
+          // the socket idle timeout kills the connection before the gateway
+          // ever responds (verified on the notebook: 64KB passes instantly,
+          // 131KB dies at exactly 15s). Bun's write() returns the number of
+          // bytes accepted (0 when its buffer is full), not a boolean, so
+          // the accepted count — not the slice length — must drive the loop.
           const head = buildHead(req, reqPath(req), bodyBuf ? bodyBuf.length : null);
           (async () => {
             try {
@@ -221,9 +224,10 @@ function forward(req, bodyBuf) {
                 let off = 0;
                 while (off < bodyBuf.length) {
                   const slice = bodyBuf.subarray(off, off + 16384);
-                  const ok = s.write(slice);
-                  off += slice.length;
-                  if (ok === false) await new Promise((res) => { drainResolve = res; });
+                  const written = s.write(slice);
+                  const accepted = typeof written === "number" ? written : written === false ? 0 : slice.length;
+                  off += accepted;
+                  if (accepted < slice.length) await new Promise((resolve) => { drainResolve = resolve; });
                 }
               }
             } catch {}

@@ -437,6 +437,109 @@ func TestRelayForwardsLargeBody(t *testing.T) {
 	}
 }
 
+// TestRelayForwardsLargeBodyDelayedReader forces socket backpressure: the
+// upstream sleeps before reading, so the relay's Bun.connect write buffer
+// fills mid-body. The relay must advance only by the bytes Bun accepted
+// (write() returns a count, 0 when full) and retry the remainder after
+// drain; advancing by slice length regardless truncates the body and the
+// upstream waits forever for the rest.
+func TestRelayForwardsLargeBodyDelayedReader(t *testing.T) {
+	if !bunAvailable(t) {
+		return
+	}
+	t.Setenv(envPort, "0")
+	for _, key := range []string{"HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"} {
+		t.Setenv(key, "")
+	}
+
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upstream.Close()
+
+	const wantLen = 8 * 1024 * 1024
+	type capture struct {
+		bodyLen int
+		allA    bool
+		err     error
+	}
+	captured := make(chan capture, 1)
+	go func() {
+		conn, err := upstream.Accept()
+		if err != nil {
+			captured <- capture{err: err}
+			return
+		}
+		defer conn.Close()
+		// Delay reading so the relay's write buffer fills and backpressure
+		// (partial/zero writes + drain) is actually exercised.
+		time.Sleep(2 * time.Second)
+		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+		var buf bytes.Buffer
+		tmp := make([]byte, 32768)
+		headEnd := -1
+		contentLength := -1
+		for headEnd < 0 || buf.Len() < headEnd+contentLength {
+			n, rerr := conn.Read(tmp)
+			if rerr != nil {
+				captured <- capture{err: rerr}
+				return
+			}
+			buf.Write(tmp[:n])
+			if headEnd < 0 {
+				if idx := bytes.Index(buf.Bytes(), []byte("\r\n\r\n")); idx >= 0 {
+					headEnd = idx + 4
+					for _, line := range strings.Split(string(buf.Bytes()[:headEnd]), "\r\n") {
+						if strings.HasPrefix(strings.ToLower(line), "content-length:") {
+							contentLength, _ = strconv.Atoi(strings.TrimSpace(line[len("content-length:"):]))
+						}
+					}
+				}
+			}
+		}
+		body := buf.Bytes()[headEnd : headEnd+contentLength]
+		payload := "data: [DONE]\n\n"
+		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(payload), payload)
+		captured <- capture{bodyLen: len(body), allA: strings.Trim(string(body), "a") == ""}
+	}()
+
+	m := New(log.New(io.Discard, "", 0), io.Discard)
+	t.Cleanup(m.Stop)
+	base, err := m.Ensure(context.Background(), "http://"+upstream.Addr().String())
+	if err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, base+"/v1/chat/completions", strings.NewReader(strings.Repeat("a", wantLen)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("relay delayed-reader request: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("relay status = %d, want 200 (body %q)", resp.StatusCode, respBody)
+	}
+
+	select {
+	case got := <-captured:
+		if got.err != nil {
+			t.Fatalf("upstream capture: %v", got.err)
+		}
+		if got.bodyLen != wantLen || !got.allA {
+			t.Fatalf("upstream body len=%d allA=%v, want %d bytes intact", got.bodyLen, got.allA, wantLen)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("upstream capture timed out (body truncated by backpressure mishandling)")
+	}
+}
+
 func TestStopKillsChildren(t *testing.T) {
 	if !bunAvailable(t) {
 		return
