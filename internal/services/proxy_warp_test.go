@@ -209,6 +209,12 @@ func TestClientOpenCodeIdentitySyntheticProjectFallback(t *testing.T) {
 	if !genuineOpenCodeClient(req) {
 		t.Fatalf("identity-less request with configured synthetic project must be treated as genuine")
 	}
+	// A non-opencode UA from an identity-less caller must not be forwarded;
+	// the gateway soft-rejects it with a 429 loop (replayed live).
+	req.Header.Set("User-Agent", "Go-http-client/1.1")
+	if _, identity = clientOpenCodeIdentity(req); identity.UserAgent != "" {
+		t.Fatalf("identity-less client UA forwarded: %q, want empty for OpenCode UA fallback", identity.UserAgent)
+	}
 	// Genuine client identity still wins over the synthetic fallback.
 	req.Header.Set("X-Opencode-Session-Id", "ses_d820edd22ffdv1ii2r1NQymyfz")
 	req.Header.Set("X-Opencode-Project", "9cb33c08a1f53d81899c5c7333ad5e7d60d8b919")

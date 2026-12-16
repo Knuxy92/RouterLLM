@@ -242,10 +242,18 @@ func clientOpenCodeIdentity(r *http.Request) (string, opencode.ClientIdentity) {
 		}
 	}
 	identity := opencode.ClientIdentity{
-		UserAgent: strings.TrimSpace(r.UserAgent()),
-		Client:    strings.TrimSpace(r.Header.Get("X-Opencode-Client")),
-		Project:   strings.TrimSpace(r.Header.Get("X-Opencode-Project")),
-		Accept:    strings.TrimSpace(r.Header.Get("Accept")),
+		Client:  strings.TrimSpace(r.Header.Get("X-Opencode-Client")),
+		Project: strings.TrimSpace(r.Header.Get("X-Opencode-Project")),
+		Accept:  strings.TrimSpace(r.Header.Get("Accept")),
+	}
+	if sessionID != "" {
+		// Genuine OpenCode clients identify themselves with a ses_ session
+		// header and their real UA. Identity-less callers (Go/curl/Python
+		// SDKs) must not forward their own User-Agent: the gateway soft-
+		// rejects non-opencode UAs with a 429 on every egress bucket
+		// (replayed live: Go-http-client/1.1 -> 429 loop, opencode UA -> 200).
+		// Leaving it empty makes SetHeadersIdentity fall back to the OpenCode UA.
+		identity.UserAgent = strings.TrimSpace(r.UserAgent())
 	}
 
 	for _, key := range []string{"X-Session-Affinity", "X-Opencode-Session", "X-Session-Id"} {
