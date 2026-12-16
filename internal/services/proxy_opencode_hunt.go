@@ -60,6 +60,7 @@ func (p *Proxy) huntOpenEgress(ctx context.Context, pv *provider.Provider, key s
 		rotator.MarkSpent(spentBucket)
 	}
 	rotations := 0
+	unknownStreak := 0
 	knownSpent := spentBucket != "" && spentBucket == rotator.Status().Bucket
 	for {
 		if ctx.Err() != nil {
@@ -67,13 +68,25 @@ func (p *Proxy) huntOpenEgress(ctx context.Context, pv *provider.Provider, key s
 		}
 		if !knownSpent {
 			switch p.probeEgress(ctx, pv, key, call, sessionID) {
-			case probeFresh, probeUnknown:
-				// Unknown (transport hiccup, relay still settling) falls
-				// back to retrying the real prompt; the transient retry
-				// loop owns that failure mode. Only an explicit
-				// free-limit refusal proves the bucket spent.
+			case probeFresh:
 				return huntFresh, rotations
+			case probeUnknown:
+				// Transport-level failure (relay respawning after a
+				// recycle, tunnel still settling) says nothing about
+				// the bucket: re-probe the same bucket a few times
+				// instead of declaring it fresh and letting the real
+				// prompt discover the outage. Only an explicit
+				// free-limit refusal proves a bucket spent.
+				unknownStreak++
+				if unknownStreak >= 20 {
+					return huntFresh, rotations
+				}
+				if p.sleepFor(ctx, 500*time.Millisecond) {
+					return huntCancelled, rotations
+				}
+				continue
 			case probeSpent:
+				unknownStreak = 0
 				if bucket := rotator.Status().Bucket; bucket != "" {
 					rotator.MarkSpent(bucket)
 				}
@@ -96,6 +109,7 @@ func (p *Proxy) huntOpenEgress(ctx context.Context, pv *provider.Provider, key s
 			continue
 		}
 		rotations++
+		unknownStreak = 0
 		if recycler := p.relayRecyclerInstance(); recycler != nil {
 			if err := recycler.Recycle(ctx, pv.BaseURL); err != nil && ctx.Err() == nil {
 				p.log.Printf("opencode tls relay recycle via %s: %v", pv.Name, err)

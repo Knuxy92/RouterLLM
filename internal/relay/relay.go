@@ -185,45 +185,48 @@ func (m *Manager) Recycle(ctx context.Context, baseURL string) error {
 	upstream := UpstreamFor(strings.TrimRight(strings.TrimSpace(baseURL), "/"))
 
 	m.mu.Lock()
-	var stale []*proc
-	for key, p := range m.procs {
+	var found *proc
+	for _, p := range m.procs {
 		if sameOrigin(baseURL, p.baseURL()) || p.upstream == upstream {
-			stale = append(stale, p)
-			delete(m.procs, key)
+			found = p
+			break
 		}
 	}
 	m.mu.Unlock()
 
-	if len(stale) == 0 {
+	if found == nil {
 		return nil
 	}
-	for _, p := range stale {
-		killChildTree(p)
-		p.cancel()
+	// Restart the child in place: canceling its spawn context makes the
+	// supervisor respawn it on the same sticky port, so provider base URLs
+	// baked at config load stay valid. Killing the proc and re-Ensuring
+	// instead would lose the sticky port on the first failed bind and
+	// strand every already-resolved relay URL on a dead port.
+	killChildTree(found)
+	found.mu.Lock()
+	supCancel := found.supCancel
+	found.mu.Unlock()
+	if supCancel != nil {
+		supCancel()
 	}
-	for _, p := range stale {
-		select {
-		case <-p.done:
-		case <-time.After(2 * time.Second):
-		}
-	}
-	// A killed child can linger on the sticky port briefly (notably a
-	// re-exec'd grandchild on Windows); respawning onto a still-held port
-	// would health-check against the dying child and then lose the port.
-	// Wait for the listener to go away before Ensure binds it again.
-	port := stale[0].port
+	healthURL := fmt.Sprintf("http://127.0.0.1:%d/health", found.port)
+	client := &http.Client{Timeout: 400 * time.Millisecond}
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 100*time.Millisecond)
-		if err != nil {
-			break
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		conn.Close()
-		time.Sleep(100 * time.Millisecond)
+		resp, err := client.Get(healthURL)
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return nil
+			}
+		}
+		time.Sleep(healthTick)
 	}
-	_, err := m.Ensure(ctx, stale[0].upstream)
 
-	return err
+	return fmt.Errorf("relay: child on port %d did not come back after recycle", found.port)
 }
 
 // killChildTree terminates the child's whole process tree. Plain context

@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"os/exec"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -542,13 +541,6 @@ func TestRelayForwardsLargeBodyDelayedReader(t *testing.T) {
 }
 
 func TestRecycleRespawnsChildOnSamePort(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		// Bun re-execs on Windows: killing the direct child can leave a
-		// grandchild holding the sticky listen port, so the respawn binds
-		// late or not at all within the test window. Recycle is exercised
-		// end to end on Linux (the deployment target) instead.
-		t.Skip("recycle respawn is unreliable under Windows bun re-exec; verified on Linux")
-	}
 	if !bunAvailable(t) {
 		return
 	}
