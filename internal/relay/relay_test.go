@@ -181,14 +181,15 @@ func TestEnsureRecoversAfterChildKill(t *testing.T) {
 	}
 }
 
-// TestRelayForwardsRawHeaderOrder captures the exact bytes the relay sends
-// upstream and pins the CLI wire shape: application headers in SDK order,
-// automatic headers (Connection, Accept, Host, Accept-Encoding,
-// Content-Length) appended after them, and RouterLLM-internal headers
-// (x-opencode-request) plus the Go transport's Accept/Accept-Encoding
-// dropped. The gateway scores this ordering from scored addresses; Bun's
-// fetch serializer reorders it, which is why the relay writes raw HTTP.
-func TestRelayForwardsRawHeaderOrder(t *testing.T) {
+// TestRelayForwardsFetchHeaderOrder captures the exact bytes the relay sends
+// upstream and pins the Bun fetch wire shape: user headers serialized
+// alphabetically (Bun fetch behavior), transport headers (Host,
+// Content-Length) appended last by the stack, and RouterLLM-internal
+// headers (x-opencode-request) plus the Go transport's Accept/
+// Accept-Encoding values dropped. This shape was proven live (200) under
+// Bun 1.4.4 fetch, the runtime upstream pins; the previous raw-socket
+// serializer returned 429 on the same body, headers, and egress.
+func TestRelayForwardsFetchHeaderOrder(t *testing.T) {
 	if !bunAvailable(t) {
 		return
 	}
@@ -300,30 +301,27 @@ func TestRelayForwardsRawHeaderOrder(t *testing.T) {
 	}
 
 	lines := strings.Split(strings.TrimSuffix(got.head, "\r\n\r\n"), "\r\n")
-	wantFirst := []string{
+	wantHead := []string{
 		"POST /v1/chat/completions?x=1 HTTP/1.1",
+		"Accept: */*",
+		"Accept-Encoding: gzip, deflate, br, zstd",
 		"Authorization: Bearer public",
+		"Connection: keep-alive",
 		"Content-Type: application/json",
 		"User-Agent: opencode/latest/2.3.2/cli",
 		"b3: abc",
 		"traceparent: 00-abc-def-01",
 		"x-opencode-client: cli",
 		"x-opencode-session: ses_test",
-		"Connection: keep-alive",
-		"Accept: */*",
+		"Host: " + upstream.Addr().String(),
+		"Content-Length: 7",
 	}
-	if len(lines) < len(wantFirst)+3 {
-		t.Fatalf("upstream head lines = %q, want at least the CLI-order prefix", got.head)
+	if len(lines) != len(wantHead) {
+		t.Fatalf("upstream head lines = %d, want %d\nfull head:\n%s", len(lines), len(wantHead), got.head)
 	}
-	for i, want := range wantFirst {
+	for i, want := range wantHead {
 		if lines[i] != want {
 			t.Fatalf("head line %d = %q, want %q\nfull head:\n%s", i, lines[i], want, got.head)
-		}
-	}
-	rest := strings.Join(lines[len(wantFirst):], "\n")
-	for _, want := range []string{"Host: " + upstream.Addr().String(), "Accept-Encoding: gzip, deflate, br, zstd", "Content-Length: 7"} {
-		if !strings.Contains(rest, want) {
-			t.Fatalf("automatic headers missing %q in:\n%s", want, got.head)
 		}
 	}
 	for _, banned := range []string{"x-opencode-request", "text/event-stream", "Accept-Encoding: gzip\r\n"} {

@@ -140,6 +140,18 @@ func relayBin() string {
 	if bin := strings.TrimSpace(os.Getenv(envBin)); bin != "" {
 		return bin
 	}
+	// Prefer a bundled Bun 1.4.4 next to this executable: the opencode
+	// gateway verdict is proven only for that runtime's fetch stack, and a
+	// PATH bun of any other version silently changes the wire fingerprint.
+	if exe, err := os.Executable(); err == nil {
+		dir := exe[:strings.LastIndex(exe, string(os.PathSeparator))+1]
+		for _, name := range []string{"bun_1_44.exe", "bun-1.4.4.exe", "bun_1_44", "bun-1.4.4"} {
+			cand := dir + name
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				return cand
+			}
+		}
+	}
 	return "bun"
 }
 

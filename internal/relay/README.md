@@ -25,20 +25,27 @@ client ──► RouterLLM (:1765)
   child (Ensure is idempotent; a base_url already pointing at a supervised
   relay is returned unchanged — never double-wrapped).
 - The relay script (`bun-relay.ts`, embedded via `go:embed`, materialized in
-  `os.TempDir()/routerllm-relay/`) forwards by writing the HTTP/1.1 request
-  raw over a `Bun.connect` TLS socket, in the real CLI's wire order:
-  application headers in SDK order (`Authorization`, `Content-Type`,
-  `User-Agent`, `b3`, `traceparent`, `x-opencode-*`, `x-session-*`), then the
-  automatic headers the stack appends (`Connection`, `Accept: */*`, `Host`,
-  `Accept-Encoding: gzip, deflate, br, zstd`, `Content-Length`). This matters:
-  Bun's `fetch` serializer reorders headers (and the Go client's arrive
-  alphabetical via the relay), and from scored (datacenter) addresses the
-  gateway refuses that wire shape with a soft 429 while the CLI order passes
-  — verified live 2026-12-16 from the server (standalone fetch failed every
-  header/body morph; raw CLI-order writes passed direct and via WARP). The
-  request body is buffered before writing because Bun through an egress
-  proxy resets a streamed body (`ECONNRESET` after 15s) while a buffered
-  one forwards normally. Responses are dechunked and streamed back.
+  `os.TempDir()/routerllm-relay/`) forwards with Bun's global `fetch`, the
+  same stack the real OpenCode binary uses (upstream pins `bun@1.4.4`; its
+  model path never touches `node:tls`). This matters: verified live
+  2026-12-16, the identical captured body and header set returned 429 over
+  curl, over raw socket writes, and over a hand-rolled `node:tls` HTTP/1.1
+  transport, and 200 over Bun 1.4.4 fetch — the gateway judges the TLS/HTTP
+  stack that built the request (its ClientHello fingerprint), not IP, body,
+  or header order alone. Bun fetch serializes headers alphabetically; that
+  shape is accepted from the 1.4.4 stack. The child must therefore run a
+  1.4.4 binary: `relayBin` prefers `OPENCODE_RELAY_BIN`, then a bundled
+  `bun_1_44`/`bun-1.4.4` binary next to the executable, then PATH `bun`
+  (the child logs its version and warns on mismatch). Request bodies to
+  opencode.ai hosts are gzipped (`Content-Encoding: gzip`) as the real
+  client sends them; other upstreams pass through plain. The body is
+  buffered before sending because Bun through an egress proxy resets a
+  streamed request body (`ECONNRESET` after 15s) while a buffered one
+  forwards normally. Bun fetch cannot use a socks5 proxy directly
+  (`UnsupportedProxyProtocol`), so a socks5 egress is bridged by a small
+  loopback HTTP CONNECT forwarder inside the child. Responses stream back
+  through `Bun.serve`; fetch decompresses gzip transparently, so
+  `Content-Encoding` is stripped on return.
 - The manager supervises the child: exit → respawn with backoff (1s→30s).
   `Manager.Stop` (wired via `defer` in `main`) kills it on shutdown.
 

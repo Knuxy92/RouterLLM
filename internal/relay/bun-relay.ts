@@ -1,3 +1,6 @@
+import net from "node:net";
+import { gzipSync } from "node:zlib";
+
 const UPSTREAM_DEFAULT = "https://opencode.ai";
 
 // args: --port <n> --upstream <origin>   (both required; spawned by RouterLLM)
@@ -9,24 +12,28 @@ for (let i = 0; i < argv.length; i++) {
   if (argv[i] === "--upstream") upstreamStr = argv[++i];
 }
 const upstream = new URL(upstreamStr);
-const isHttps = upstream.protocol === "https:";
 const upstreamHost = upstream.hostname;
-const upstreamPort = upstream.port ? Number(upstream.port) : isHttps ? 443 : 80;
 const egress = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || "";
 const proxyUrl = egress && !isLoopback(upstreamHost) ? egress : "";
 function isLoopback(h) { return h === "127.0.0.1" || h === "localhost" || h === "::1"; }
+function isOpencodeHost(h) { return h === "opencode.ai" || h.endsWith(".opencode.ai"); }
 
-// The opencode gateway scores the wire shape of the request, header order
-// included: the real CLI sends application headers in SDK order and lets the
-// HTTP stack append its automatic headers (Connection, Accept, Host,
-// Accept-Encoding, Content-Length) after them. Bun's fetch re-serializes
-// headers (and the Go client's headers arrive alphabetical via the relay),
-// which the gateway refuses from scored (datacenter) addresses even though
-// the same shape passes from residential ones. So instead of fetch(), this
-// relay writes the HTTP/1.1 request raw over a Bun.connect TLS socket in
-// exactly the CLI's wire order. The request body is still buffered first:
-// Bun 1.3.14 through HTTPS_PROXY resets a streamed request body
-// (ECONNRESET after 15s) while a buffered body forwards fine.
+// Transport rationale (verified 2026-12-16 on the Windows box, see
+// .lab/finding-bun144-fetch-200.md): the opencode gateway decides on the
+// TLS/HTTP stack that built the request, not on IP, body, or headers alone.
+// The same captured body and header set returned 429 over curl/schannel, over
+// raw socket writes, and over node:tls with forced HTTP/1.1 — and 200 over
+// Bun 1.4.4's global fetch, the exact stack the real OpenCode binary uses
+// (upstream pins bun@1.4.4; its model path uses global fetch, never
+// node:tls). So this relay now forwards with fetch() and lets Bun build the
+// handshake. Two consequences are handled explicitly below:
+//   - Bun fetch proxy only accepts http/https proxies. A socks5 egress is
+//     bridged by a tiny local HTTP CONNECT -> SOCKS5 forwarder (bottom).
+//   - Bun fetch transparently decompresses gzip responses, so the response
+//     Content-Encoding header must be stripped on the way back to Go.
+// The request body stays fully buffered before forwarding: streamed request
+// bodies through a proxy reset under older Bun versions while buffered
+// bodies forward fine.
 const CLI_ORDER = [
   ["authorization", "Authorization"],
   ["content-type", "Content-Type"],
@@ -41,15 +48,182 @@ const CLI_ORDER = [
   ["x-session-id", "x-session-id"],
 ];
 const DROP = new Set(["host", "content-length", "connection", "accept", "accept-encoding", "x-opencode-request"]);
+const RESP_DROP = new Set(["connection", "transfer-encoding", "content-length", "content-encoding", "keep-alive", "te", "trailer", "upgrade", "proxy-authenticate", "proxy-authorization"]);
 
-function buildHead(req, target, bodyLen) {
-  const lines = [req.method + " " + target + " HTTP/1.1"];
+class Reader {
+  constructor(sock) {
+    this.chunks = [];
+    this.len = 0;
+    this.waiter = null;
+    this.error = null;
+    sock.on("data", (chunk) => {
+      this.chunks.push(Buffer.from(chunk));
+      this.len += chunk.length;
+      this.pump();
+    });
+    sock.on("error", (err) => {
+      this.error = err;
+      this.pump();
+    });
+  }
+  pump() {
+    if (this.waiter) {
+      const w = this.waiter;
+      this.waiter = null;
+      w();
+    }
+  }
+  async read(n) {
+    while (this.len < n) {
+      if (this.error) throw this.error;
+      await new Promise((resolve) => { this.waiter = resolve; });
+    }
+    const parts = [];
+    let need = n;
+    while (need > 0) {
+      const first = this.chunks[0];
+      if (first.length <= need) {
+        parts.push(first);
+        this.chunks.shift();
+        this.len -= first.length;
+        need -= first.length;
+      } else {
+        parts.push(first.subarray(0, need));
+        this.chunks[0] = first.subarray(need);
+        this.len -= need;
+        need = 0;
+      }
+    }
+    return Buffer.concat(parts, n);
+  }
+}
+
+function socks5Connect(proxy, host, targetPort) {
+  return new Promise((resolve, reject) => {
+    (async () => {
+      const sock = net.connect({ host: proxy.hostname, port: Number(proxy.port || 1080) });
+      await new Promise((res, rej) => {
+        sock.once("connect", res);
+        sock.once("error", rej);
+      });
+      const reader = new Reader(sock);
+      sock.write(Buffer.from([0x05, 0x01, 0x00]));
+      const greeting = await reader.read(2);
+      if (greeting[0] !== 0x05 || greeting[1] !== 0x00) throw new Error("socks5 greeting refused");
+      const hostBuf = Buffer.from(host, "utf8");
+      const portBuf = Buffer.alloc(2);
+      portBuf.writeUInt16BE(targetPort, 0);
+      sock.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]), hostBuf, portBuf]));
+      const head = await reader.read(4);
+      if (head[1] !== 0x00) throw new Error("socks5 connect refused rep=" + head[1]);
+      const atyp = head[3];
+      if (atyp === 0x01) await reader.read(4);
+      else if (atyp === 0x03) await reader.read((await reader.read(1))[0]);
+      else if (atyp === 0x04) await reader.read(16);
+      await reader.read(2);
+      sock.removeAllListeners("data");
+      resolve(sock);
+    })().catch(reject);
+  });
+}
+
+function readHead(sock) {
+  return new Promise((resolve, reject) => {
+    let buf = Buffer.alloc(0);
+    const cleanup = () => {
+      sock.off("data", onData);
+      sock.off("error", onErr);
+    };
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, Buffer.from(chunk)]);
+      const idx = buf.indexOf("\r\n\r\n");
+      if (idx >= 0) {
+        cleanup();
+        resolve({ head: buf.subarray(0, idx).toString("ascii"), rest: Buffer.from(buf.subarray(idx + 4)) });
+      } else if (buf.length > 65536) {
+        cleanup();
+        reject(new Error("CONNECT head too large"));
+      }
+    };
+    const onErr = (err) => {
+      cleanup();
+      reject(err);
+    };
+    sock.on("data", onData);
+    sock.on("error", onErr);
+  });
+}
+
+// Bun fetch cannot use a socks5 proxy directly (UnsupportedProxyProtocol).
+// When the configured egress is socks5, serve a tiny loopback HTTP CONNECT
+// proxy that tunnels each connection through SOCKS5, and point fetch at it.
+async function startSocksBridge(proxy) {
+  const server = net.createServer((client) => {
+    (async () => {
+      let up = null;
+      const kill = () => {
+        try { client.destroy(); } catch {}
+        try { up && up.destroy(); } catch {}
+      };
+      try {
+        const parsed = await readHead(client);
+        const first = parsed.head.split("\r\n")[0] || "";
+        const m = /^CONNECT\s+(\S+)\s+HTTP\/1\.[01]$/.exec(first);
+        if (!m) throw new Error("only CONNECT is supported");
+        const target = m[1];
+        const ci = target.lastIndexOf(":");
+        if (ci < 0) throw new Error("bad CONNECT target");
+        const host = target.slice(0, ci).replace(/^\[|\]$/g, "");
+        const targetPort = Number(target.slice(ci + 1));
+        up = await socks5Connect(proxy, host, targetPort);
+        client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (parsed.rest.length) up.write(parsed.rest);
+        client.on("data", (c) => { try { up.write(c); } catch {} });
+        up.on("data", (c) => { try { client.write(c); } catch {} });
+        client.on("error", kill);
+        client.on("close", kill);
+        up.on("error", kill);
+        up.on("close", kill);
+      } catch (e) {
+        try { client.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"); } catch {}
+        kill();
+      }
+    })();
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const addr = server.address();
+  return "http://127.0.0.1:" + addr.port;
+}
+
+async function resolveFetchProxy() {
+  if (!proxyUrl) return "";
+  let u;
+  try {
+    u = new URL(proxyUrl);
+  } catch {
+    return proxyUrl;
+  }
+  if (u.protocol === "socks5:" || u.protocol === "socks5h:") {
+    return await startSocksBridge(u);
+  }
+  return proxyUrl;
+}
+const fetchProxy = await resolveFetchProxy();
+
+function buildFetchHeaders(req, payloadLen, gzipped) {
+  const headers = new Headers();
   const seen = new Set();
-  for (const [lower, canonical] of CLI_ORDER) {
+  for (const pair of CLI_ORDER) {
+    const lower = pair[0];
+    const canonical = pair[1];
     const v = req.headers.get(lower);
     if (v !== null) {
-      lines.push(canonical + ": " + v);
+      headers.set(canonical, v);
       seen.add(lower);
+      if (lower === "authorization" && gzipped) headers.set("Content-Encoding", "gzip");
     }
   }
   const rest = [];
@@ -58,208 +232,46 @@ function buildHead(req, target, bodyLen) {
     if (!seen.has(lk) && !DROP.has(lk)) rest.push([k, v]);
   });
   rest.sort((a, b) => (a[0] < b[0] ? -1 : 1));
-  for (const [k, v] of rest) lines.push(k + ": " + v);
-  lines.push("Connection: keep-alive");
-  lines.push("Accept: */*");
-  lines.push("Host: " + upstream.host);
-  lines.push("Accept-Encoding: gzip, deflate, br, zstd");
-  if (bodyLen !== null) lines.push("Content-Length: " + bodyLen);
-  return lines.join("\r\n") + "\r\n\r\n";
+  for (const pair of rest) headers.set(pair[0], pair[1]);
+  headers.set("Connection", "keep-alive");
+  headers.set("Accept", "*/*");
+  headers.set("Accept-Encoding", "gzip, deflate, br, zstd");
+  if (payloadLen !== null) headers.set("Content-Length", String(payloadLen));
+  return headers;
 }
 
-function forward(req, bodyBuf) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const settle = (resp) => {
-      if (settled) return;
-      settled = true;
-      resolve(resp);
-    };
-    let controller = null;
-    let finished = false;
-    let buf = Buffer.alloc(0);
-    let parsed = false;
-    let mode = "close";
-    let remain = 0;
-    let chunkState = "size";
-    let chunkRemain = 0;
-    let socket = null;
-    let drainResolve = null;
-
-    const finishBody = () => {
-      if (finished) return;
-      finished = true;
-      try { controller && controller.close(); } catch {}
-      try { socket && socket.end(); } catch {}
-    };
-    const failBody = (err) => {
-      if (finished) return;
-      finished = true;
-      try { controller && controller.error(err); } catch {}
-      try { socket && socket.end(); } catch {}
-    };
-
-    const drainBody = () => {
-      for (;;) {
-        if (mode === "length") {
-          if (remain <= 0) { finishBody(); return; }
-          if (buf.length === 0) return;
-          const take = Math.min(remain, buf.length);
-          controller.enqueue(new Uint8Array(buf.subarray(0, take)));
-          buf = Buffer.from(buf.subarray(take));
-          remain -= take;
-          if (remain === 0) { finishBody(); return; }
-          return;
-        }
-        if (mode === "close") {
-          if (buf.length === 0) return;
-          controller.enqueue(new Uint8Array(buf));
-          buf = Buffer.alloc(0);
-          return;
-        }
-        // chunked
-        if (chunkState === "size") {
-          const idx = buf.indexOf("\r\n");
-          if (idx < 0) return;
-          const line = buf.subarray(0, idx).toString("ascii");
-          buf = Buffer.from(buf.subarray(idx + 2));
-          const size = parseInt(line.split(";")[0].trim(), 16);
-          if (Number.isNaN(size)) { failBody(new Error("bad chunk size")); return; }
-          if (size === 0) { chunkState = "trailer"; continue; }
-          chunkRemain = size;
-          chunkState = "data";
-          continue;
-        }
-        if (chunkState === "data") {
-          if (buf.length === 0) return;
-          const take = Math.min(chunkRemain, buf.length);
-          controller.enqueue(new Uint8Array(buf.subarray(0, take)));
-          buf = Buffer.from(buf.subarray(take));
-          chunkRemain -= take;
-          if (chunkRemain > 0) return;
-          chunkState = "data-end";
-          continue;
-        }
-        if (chunkState === "data-end") {
-          if (buf.length < 2) return;
-          buf = Buffer.from(buf.subarray(2));
-          chunkState = "size";
-          continue;
-        }
-        // trailer: consume lines until an empty line
-        const idx = buf.indexOf("\r\n");
-        if (idx < 0) return;
-        buf = Buffer.from(buf.subarray(idx + 2));
-        if (idx === 0) { finishBody(); return; }
-      }
-    };
-
-    const onData = (chunk) => {
-      buf = Buffer.concat([buf, Buffer.from(chunk)]);
-      if (!parsed) {
-        for (;;) {
-          const idx = buf.indexOf("\r\n\r\n");
-          if (idx < 0) {
-            if (buf.length > 65536) { settle(new Response("Bad Gateway", { status: 502 })); failBody(new Error("upstream headers too large")); }
-            return;
-          }
-          const headText = buf.subarray(0, idx).toString("ascii");
-          const headLines = headText.split("\r\n");
-          const statusMatch = /^HTTP\/1\.[01] (\d{3})/.exec(headLines[0] || "");
-          const status = statusMatch ? Number(statusMatch[1]) : 502;
-          buf = Buffer.from(buf.subarray(idx + 4));
-          if (status >= 100 && status < 200 && status !== 101) continue; // interim response: parse the next block
-          const respHeaders = {};
-          for (const line of headLines.slice(1)) {
-            const c = line.indexOf(":");
-            if (c < 0) continue;
-            const name = line.slice(0, c).trim().toLowerCase();
-            const value = line.slice(c + 1).trim();
-            if (["connection", "transfer-encoding", "content-length", "keep-alive", "te", "trailer", "upgrade", "proxy-authenticate", "proxy-authorization"].includes(name)) continue;
-            respHeaders[name] = value;
-          }
-          const noBody = req.method === "HEAD" || status === 204 || status === 304;
-          const stream = new ReadableStream({
-            start(c) { controller = c; },
-            cancel() { try { socket && socket.end(); } catch {} },
-          });
-          settle(new Response(noBody ? null : stream, { status, headers: respHeaders }));
-          if (noBody) { finishBody(); return; }
-          const te = (headLines.find(l => /^transfer-encoding:/i.test(l)) || "").toLowerCase();
-          if (te.includes("chunked")) {
-            mode = "chunked";
-          } else {
-            const clLine = headLines.find(l => /^content-length:/i.test(l)) || "";
-            const cl = parseInt(clLine.split(":")[1] || "", 10);
-            if (!Number.isNaN(cl)) { mode = "length"; remain = cl; } else { mode = "close"; }
-          }
-          parsed = true;
-          drainBody();
-          return;
-        }
-      }
-      if (controller) drainBody();
-    };
-
-    const opts = {
-      hostname: upstreamHost,
-      port: upstreamPort,
-      tls: isHttps,
-      idleTimeout: 120000,
-      socket: {
-        open(s) {
-          // Write the body in slices, advancing only by the bytes the
-          // socket actually accepted and waiting for drain in between: a
-          // single large write (>64KB) through Bun.connect stalls until
-          // the socket idle timeout kills the connection before the gateway
-          // ever responds (verified on the notebook: 64KB passes instantly,
-          // 131KB dies at exactly 15s). Bun's write() returns the number of
-          // bytes accepted (0 when its buffer is full), not a boolean, so
-          // the accepted count — not the slice length — must drive the loop.
-          const head = buildHead(req, reqPath(req), bodyBuf ? bodyBuf.length : null);
-          (async () => {
-            try {
-              s.write(head);
-              if (bodyBuf && bodyBuf.length) {
-                let off = 0;
-                while (off < bodyBuf.length) {
-                  const slice = bodyBuf.subarray(off, off + 16384);
-                  const written = s.write(slice);
-                  const accepted = typeof written === "number" ? written : written === false ? 0 : slice.length;
-                  off += accepted;
-                  if (accepted < slice.length) await new Promise((resolve) => { drainResolve = resolve; });
-                }
-              }
-            } catch {}
-          })();
-        },
-        data(s, d) { onData(d); },
-        drain(s) {
-          if (drainResolve) {
-            const r = drainResolve;
-            drainResolve = null;
-            r();
-          }
-        },
-        error(s, e) {
-          if (!parsed) settle(new Response("Bad Gateway", { status: 502 }));
-          else failBody(e instanceof Error ? e : new Error(String(e)));
-        },
-        close(s) {
-          if (!parsed) settle(new Response("Bad Gateway", { status: 502 }));
-          else if (mode === "close") { if (buf.length && controller) { try { controller.enqueue(new Uint8Array(buf)); } catch {} buf = Buffer.alloc(0); } finishBody(); }
-          else if (!finished) failBody(new Error("upstream closed early"));
-        },
-      },
-    };
-    if (isHttps) opts.servername = upstreamHost;
-    if (proxyUrl) opts.proxy = { type: "http", url: proxyUrl };
-    try {
-      socket = Bun.connect(opts);
-    } catch {
-      settle(new Response("Bad Gateway", { status: 502 }));
+async function forward(req, bodyBuf) {
+  let payload = null;
+  let gzipped = false;
+  if (bodyBuf && bodyBuf.length) {
+    if (!req.headers.get("content-encoding") && isOpencodeHost(upstreamHost)) {
+      payload = gzipSync(Buffer.from(bodyBuf));
+      gzipped = true;
+    } else {
+      payload = Buffer.from(bodyBuf);
     }
+  }
+  const target = upstream.protocol + "//" + upstream.host + reqPath(req);
+  const init = {
+    method: req.method,
+    headers: buildFetchHeaders(req, payload ? payload.length : null, gzipped),
+    redirect: "manual",
+    signal: req.signal,
+  };
+  if (payload) init.body = payload;
+  if (fetchProxy) init.proxy = fetchProxy;
+  let res;
+  try {
+    res = await fetch(target, init);
+  } catch (e) {
+    return new Response("Bad Gateway", { status: 502 });
+  }
+  const respHeaders = {};
+  res.headers.forEach((v, k) => {
+    const lk = k.toLowerCase();
+    if (!RESP_DROP.has(lk)) respHeaders[lk] = v;
   });
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: respHeaders });
 }
 
 function reqPath(req) {
@@ -281,4 +293,7 @@ Bun.serve({
   },
 });
 
-console.log("relay :" + port + " -> " + upstreamStr);
+console.log("relay bun=" + Bun.version + " :" + port + " -> " + upstreamStr + (fetchProxy ? " proxy=" + fetchProxy : ""));
+if (Bun.version !== "1.4.4") {
+  console.log("WARN relay: Bun " + Bun.version + " != 1.4.4; the opencode gateway verdict is only proven for 1.4.4 (set OPENCODE_RELAY_BIN to a 1.4.4 binary)");
+}
