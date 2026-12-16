@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"routerllm/internal/adapter"
 	"routerllm/internal/opencode"
@@ -157,6 +159,33 @@ func (p *Proxy) translateOpenCodeRoute(route provider.Route, path string, routeB
 // openCodeMinMaxTokens is the gateway's floor: max token caps below it are
 // rejected with "The number must be `>= 16`" (the admin test panel's clamp
 // happily lets 1-15 through).
+
+// openCodeFreeLimitDefaultWait paces free-limit retries when the gateway
+// sends no usable Retry-After. Real 429s observed live carry ~3600-4300s;
+// the default only governs header-less (e.g. synthetic) responses.
+const openCodeFreeLimitDefaultWait = time.Minute
+
+// openCodeRetryWait reads the gateway's Retry-After (delta-seconds or
+// HTTP-date) verbatim — deliberately unclamped, unlike the Kilo policy: the
+// free-tier window is on the order of an hour, and sleeping less than the
+// advertised window only buys another refused attempt. A missing,
+// unparseable, or non-positive header falls back to the default wait.
+func openCodeRetryWait(header http.Header) time.Duration {
+	if header != nil {
+		if value := strings.TrimSpace(header.Get("Retry-After")); value != "" {
+			if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds > 0 {
+				return time.Duration(seconds) * time.Second
+			}
+			if when, err := http.ParseTime(value); err == nil {
+				if wait := time.Until(when); wait > 0 {
+					return wait
+				}
+			}
+		}
+	}
+
+	return openCodeFreeLimitDefaultWait
+}
 
 // clientOpenCodeIdentity extracts the genuine client's session and
 // identity headers from the inbound request. A real OpenCode client sends

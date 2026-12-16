@@ -619,7 +619,7 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 	pv.RecordRequest()
 	var lastStatus int
 	var lastErrBody []byte
-	// OpenCode 429 handling lives in the retry loop below.
+	// Egress hunting lives in the opencode 429 branch (proxy_opencode_hunt.go).
 
 	// One user send keeps one OpenCode session across every key attempt and
 	// retry — the native CLI never rotates the session mid-conversation.
@@ -857,22 +857,83 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 				break
 			}
 
+			// The OpenCode gateway answers both real free-tier exhaustion and
+			// its soft shape rejection with the same 429 FreeUsageLimitError,
+			// carrying a Retry-After on the order of an hour. A spent bucket
+			// refills with time, so instead of failing the request the proxy
+			// waits the advertised window and retries the same credential,
+			// repeating until the attempt succeeds or the client disconnects
+			// (the request context is the bound). Two cases keep the old
+			// immediate move: a bolt anonymous attempt with a live login pool
+			// falls through to that pool at once, and a 429 whose body is not
+			// the free-tier limit keeps the cooldown behaviour.
 			if pv.Style == "opencode" && r2.StatusCode == http.StatusTooManyRequests {
+				eb := ReadErrorBody(r2.Body)
+				r2.Body.Close()
+				// A spent free-tier bucket is per egress network, not per
+				// account: reconnecting WARP moves the whole leg onto a fresh
+				// bucket, so the same key can retry immediately. Hunt for an
+				// open bucket instead of retrying the real prompt blind: the
+				// hunt (single-flight across sends) marks spent buckets,
+				// rotates, recycles the relay child, and screens each new
+				// bucket with a tiny probe through the relay — unlimited
+				// rotations until a probe passes or the client disconnects.
+				// The hunt is not a transient retry — the retry counter
+				// stays where it was so the normal backoff budget is
+				// untouched. A bolt anonymous attempt with a live pool keeps
+				// a single hunted rotation before falling through to it.
+				if rotator := p.warpRotatorInstance(); rotator != nil {
+					maxRotations := -1
+					if key == opencodeAnonKey && pv.Keys.AliveCount() > 0 {
+						maxRotations = 1
+					}
+					outcome, rotations := p.huntOpenEgress(r.Context(), pv, key, call, opencodeSessionID, clientIdentity, rotator.Status().Bucket, maxRotations)
+					if outcome == huntCancelled {
+						lastStatus = r2.StatusCode
+						lastErrBody = eb
+						return nil, lastStatus, lastErrBody, true
+					}
+					if outcome == huntFresh {
+						p.log.Printf("opencode 429 via %s — fresh warp egress %s after %d rotation(s) (probe ok), retrying", pv.Name, p.warpBucket(), rotations)
+						retry--
+						continue
+					}
+				}
 				if key == opencodeAnonKey && pv.Keys.AliveCount() > 0 {
 					// Bolt with a live login pool: fall through to it now
-					// instead of staying on the anonymous credential.
-					eb := ReadErrorBody(r2.Body)
-					r2.Body.Close()
+					// instead of waiting out the anonymous bucket.
 					p.logResp(fmt.Sprintf("opencode anonymous usage-limited via %s", pv.Name), r2, eb)
 					lastStatus = r2.StatusCode
 					lastErrBody = eb
 					break
 				}
-				// Otherwise fall through to the transient handling below:
-				// quota exhaustion is per egress/model, not a dead key, and
-				// waiting out the advertised Retry-After window (or hunting
-				// fresh egress buckets with probe requests) only stalls the
-				// client. The normal retry budget applies.
+				if bytes.Contains(eb, []byte("FreeUsageLimitError")) {
+					wait := openCodeRetryWait(r2.Header)
+					if key == opencodeAnonKey {
+						p.logResp(fmt.Sprintf("opencode anonymous usage-limited via %s", pv.Name), r2, eb)
+					} else {
+						p.logResp(fmt.Sprintf("key %s usage-limited via %s", maskKey(key), pv.Name), r2, eb)
+					}
+					lastStatus = r2.StatusCode
+					lastErrBody = eb
+					p.log.Printf("opencode free-limit via %s — waiting %v before retrying the same credential", pv.Name, wait)
+					if p.sleepFor(r.Context(), wait) {
+						return nil, lastStatus, lastErrBody, true
+					}
+					retry--
+					continue
+				}
+				if key == opencodeAnonKey {
+					p.logResp(fmt.Sprintf("opencode anonymous usage-limited via %s", pv.Name), r2, eb)
+					lastStatus = r2.StatusCode
+					lastErrBody = eb
+					break
+				}
+				p.logResp(fmt.Sprintf("key %s usage-limited via %s, cooling down", maskKey(key), pv.Name), r2, eb)
+				lastStatus = r2.StatusCode
+				lastErrBody = eb
+				pv.Keys.MarkDead(key)
+				break
 			}
 
 			if transientStatuses[r2.StatusCode] {
