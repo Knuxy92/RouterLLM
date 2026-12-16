@@ -145,15 +145,18 @@ func TestOpencode429WithoutRotationKeepsOldBehaviour(t *testing.T) {
 }
 
 func TestShrinkProbeBodyKeepsShapeAndFloorsTokens(t *testing.T) {
-	in := []byte(`{"model":"m","messages":[{"role":"user","content":"huge"},{"role":"assistant","content":"hi"}],"tools":[{"type":"function"}],"max_tokens":9000,"stream":true}`)
+	in := []byte(`{"model":"m","messages":[{"role":"system","content":"harness"},{"role":"user","content":"huge"},{"role":"assistant","content":"hi"}],"tools":[{"type":"function"}],"max_tokens":9000,"stream":true}`)
 	out := shrinkProbeBody(in)
 	var doc map[string]any
 	if err := json.Unmarshal(out, &doc); err != nil {
 		t.Fatalf("probe body unmarshal: %v", err)
 	}
 	msgs, _ := doc["messages"].([]any)
-	if len(msgs) != 1 {
-		t.Fatalf("probe messages = %d, want 1 tiny turn", len(msgs))
+	if len(msgs) != 2 {
+		t.Fatalf("probe messages = %d, want system kept + 1 tiny turn", len(msgs))
+	}
+	if first, _ := msgs[0].(map[string]any); first["role"] != "system" || first["content"] != "harness" {
+		t.Fatalf("probe system message = %v, want the caller's system prompt preserved", msgs[0])
 	}
 	if tools, _ := doc["tools"].([]any); len(tools) != 1 {
 		t.Fatalf("probe tools = %d, want the caller's tools preserved", len(tools))

@@ -164,16 +164,26 @@ func (p *Proxy) probeEgress(ctx context.Context, pv *provider.Provider, key stri
 	return probeFresh
 }
 
-// shrinkProbeBody reduces a translated request body to a single tiny user
-// turn while preserving every other field (tools, system prompt, reasoning
-// dialect, model). Token caps are raised to the gateway floor of 16.
+// shrinkProbeBody reduces a translated request body to the system
+// messages plus a single tiny user turn, preserving every other field
+// (tools, reasoning dialect, model). Token caps are raised to the gateway
+// floor of 16.
 func shrinkProbeBody(body []byte) []byte {
 	var doc map[string]any
 	if err := json.Unmarshal(body, &doc); err != nil {
 		return body
 	}
-	if _, ok := doc["messages"]; ok {
-		doc["messages"] = []any{map[string]any{"role": "user", "content": "1"}}
+	if msgs, ok := doc["messages"].([]any); ok {
+		// Keep system messages verbatim: the gateway scores the harness
+		// prompt as part of the request shape, and a probe stripped of it
+		// soft-refuses on buckets the real prompt would pass.
+		kept := make([]any, 0, len(msgs)+1)
+		for _, m := range msgs {
+			if mm, ok := m.(map[string]any); ok && mm["role"] == "system" {
+				kept = append(kept, m)
+			}
+		}
+		doc["messages"] = append(kept, map[string]any{"role": "user", "content": "1"})
 	} else if _, ok := doc["input"]; ok {
 		doc["input"] = "1"
 	}
