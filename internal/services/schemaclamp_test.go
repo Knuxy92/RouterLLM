@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"routerllm/internal/settings"
 	"routerllm/internal/config"
 	"routerllm/internal/model"
 	"routerllm/internal/provider"
+	"routerllm/internal/settings"
 )
 
 func nestedSchema(levels int) map[string]any {
@@ -274,19 +274,6 @@ func TestClampToolSchemaDepthsSkipsWhenDisabled(t *testing.T) {
 	}
 }
 
-func TestForwardClampsAnthropicToolSchemasOnOpenCodeMessagesLeg(t *testing.T) {
-	upstreamDepth := runAnthropicLeg(t, true)
-
-	if upstreamDepth == 0 {
-		t.Fatal("client tool never reached the upstream messages payload")
-	}
-	if upstreamDepth > settings.Default().Limits.SchemaMaxDepth {
-		t.Fatalf("upstream input_schema depth = %d, want <= %d", upstreamDepth, settings.Default().Limits.SchemaMaxDepth)
-	}
-}
-
-// The clamp-off case proves the assertion above is not vacuous: without the
-// clamp the very same schema reaches the upstream intact.
 func TestForwardLeavesAnthropicToolSchemasWhenClampOff(t *testing.T) {
 	if depth := runAnthropicLeg(t, false); depth <= settings.Default().Limits.SchemaMaxDepth {
 		t.Fatalf("upstream input_schema depth = %d, want the schema untouched while the clamp is off", depth)

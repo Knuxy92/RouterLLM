@@ -3,53 +3,17 @@ package opencode
 import (
 	"crypto/rand"
 	"crypto/sha1"
-	_ "embed"
 	"encoding/hex"
-	"encoding/json"
 	"net/http"
 	"strings"
 )
 
 const UserAgent = "opencode/latest/2.4.5/cli"
 
-// requiredExecuteToolJSON is the Code Mode execute tool definition captured
-// from the real Rune CLI (v0.0.0-dev-1441). The gateway's structural gate
-// checks the tool schema itself: placeholder edit/read/shell/write definitions
-// or a rep-tool {"tool","arguments"} execute draw a soft 429
-// FreeUsageLimitError, while this exact definition passes.
-//
-//go:embed required_execute_tool.json
-var requiredExecuteToolJSON []byte
-
-const requiredExecuteToolName = "execute"
-
-// RequiredToolNames is the reserved-name set: a client tool colliding with one
-// of these is renamed for the upstream call and mapped back on the response.
-func RequiredToolNames() []string {
-	return []string{requiredExecuteToolName}
-}
-
-// RequiredTools returns fresh, independent copies of the gateway-required
-// tool definitions. Re-decoding each call keeps callers free to mutate the
-// returned maps without leaking state between requests.
-func RequiredTools() []map[string]any {
-	var tool map[string]any
-	if err := json.Unmarshal(requiredExecuteToolJSON, &tool); err != nil {
-		panic("opencode: invalid required execute tool definition: " + err.Error())
-	}
-
-	return []map[string]any{tool}
-}
-
 // NewSessionID returns the session header value. The gateway validates its
 // shape, so it comes from newIdentifier rather than random hex.
 func NewSessionID() string {
 	return newIdentifier("ses_")
-}
-
-// NewRequestID returns the per-attempt header value, same shape as the session.
-func NewRequestID() string {
-	return newIdentifier("msg_")
 }
 
 // newTraceIDs returns a fresh (traceID, spanID, parentID) triple as 32- and
@@ -86,21 +50,17 @@ type ClientIdentity struct {
 	ParentSessionID string
 }
 
-func SetHeaders(header http.Header, sessionID, requestID, orgID string) {
-	SetHeadersIdentity(header, sessionID, requestID, orgID, ClientIdentity{})
+func SetHeaders(header http.Header, sessionID, orgID string) {
+	SetHeadersIdentity(header, sessionID, orgID, ClientIdentity{})
 }
 
-func SetHeadersIdentity(header http.Header, sessionID, requestID, orgID string, identity ClientIdentity) {
+func SetHeadersIdentity(header http.Header, sessionID, orgID string, identity ClientIdentity) {
 	ua := identity.UserAgent
 	if ua == "" {
 		ua = UserAgent
 	}
 	header.Set("User-Agent", ua)
-	accept := identity.Accept
-	if accept == "" {
-		accept = "text/event-stream"
-	}
-	header.Set("Accept", accept)
+	header.Set("Accept", "*/*")
 	affinity := identity.SessionAffinity
 	if !strings.HasPrefix(affinity, "ses_") {
 		affinity = sessionID
@@ -115,7 +75,6 @@ func SetHeadersIdentity(header http.Header, sessionID, requestID, orgID string, 
 	if identity.ParentSessionID != "" {
 		header.Set("x-opencode-parent-session-id", identity.ParentSessionID)
 	}
-	header.Set("x-opencode-request", requestID)
 	project := identity.Project
 	if project == "" {
 		// The gateway validates the project shape (40 hex, as the real

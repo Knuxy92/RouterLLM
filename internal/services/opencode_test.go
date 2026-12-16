@@ -39,17 +39,6 @@ const openCodeCollidingTool = "execute"
 
 // openCodeSanitizedTool computes the deterministic renamed form openCodeCollidingTool
 // receives on an opencode leg.
-func openCodeSanitizedTool() string {
-	used := map[string]bool{}
-	for _, name := range opencode.RequiredToolNames() {
-		used[name] = true
-	}
-
-	return uniqueSanitizedToolName(openCodeCollidingTool, used)
-}
-
-// assertOpenCodeIdentity checks the identity header set every opencode leg
-// sends regardless of auth mode (internal/opencode.SetHeaders owns values).
 func assertOpenCodeIdentity(t *testing.T, r *http.Request) {
 	t.Helper()
 
@@ -60,7 +49,6 @@ func assertOpenCodeIdentity(t *testing.T, r *http.Request) {
 		{"x-opencode-session", "ses_"},
 		{"x-session-id", "ses_"},
 		{"x-opencode-session-id", "ses_"},
-		{"x-opencode-request", "msg_"},
 	} {
 		got := r.Header.Get(h.name)
 		// Only the prefix is this layer's business; the id shape is owned and
@@ -75,8 +63,11 @@ func assertOpenCodeIdentity(t *testing.T, r *http.Request) {
 	if got := r.Header.Get("x-opencode-client"); got != "cli" {
 		t.Errorf("x-opencode-client = %q, want cli", got)
 	}
-	if got := r.Header.Get("Accept"); got != "text/event-stream" {
-		t.Errorf("Accept = %q, want text/event-stream (matches the CLI wire shape)", got)
+	if got := r.Header.Get("Accept"); got != "*/*" {
+		t.Errorf("Accept = %q, want */* (the CLI automatic header)", got)
+	}
+	if got := r.Header.Get("x-opencode-request"); got != "" {
+		t.Errorf("x-opencode-request = %q, want empty (the CLI does not send it)", got)
 	}
 	if got := r.Header.Get("x-api-key"); got != "" {
 		t.Errorf("x-api-key = %q, want empty (opencode auth is Bearer-only)", got)
@@ -92,34 +83,6 @@ func assertOpenCodeHeaders(t *testing.T, r *http.Request) {
 	}
 }
 
-func assertRequiredToolsPresent(t *testing.T, tools []any) {
-	t.Helper()
-
-	byName := map[string]bool{}
-	for _, entry := range tools {
-		tm, ok := entry.(map[string]any)
-		if !ok {
-			continue
-		}
-		if name, _ := tm["name"].(string); name != "" {
-			byName[name] = true
-			if name == openCodeCollidingTool {
-				if strict, ok := tm["strict"].(bool); !ok || strict {
-					t.Errorf("injected tool %q must carry strict=false (got %v, present %v)", name, strict, ok)
-				}
-			}
-		}
-	}
-	for _, name := range opencode.RequiredToolNames() {
-		if !byName[name] {
-			t.Errorf("required tool %q missing from upstream tools", name)
-		}
-	}
-}
-
-// newOpencodeTestProxy points the account store and the Console server at the
-// fake upstream, so the legacy tests exercise the account-token path without
-// touching the network. The account holds no org, so no x-org-id is expected.
 func newOpencodeTestProxy(t *testing.T, upstream *httptest.Server, registry *provider.Registry) *Proxy {
 	t.Helper()
 
@@ -162,8 +125,7 @@ func opencodeTokenExchange(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func TestForwardOpenCodeInjectsToolsAndRenames(t *testing.T) {
-	sanitized := openCodeSanitizedTool()
+func TestForwardOpenCodeResponsesLegKeepsClientTool(t *testing.T) {
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		opencodeTokenExchange(w, r)
@@ -181,10 +143,9 @@ func TestForwardOpenCodeInjectsToolsAndRenames(t *testing.T) {
 			t.Errorf("body decode: %v", err)
 		}
 		tools, _ := body["tools"].([]any)
-		if len(tools) != len(opencode.RequiredToolNames())+1 {
-			t.Errorf("upstream tools = %d, want %d (required + 1 renamed client tool)", len(tools), len(opencode.RequiredToolNames())+1)
+		if len(tools) != 1 {
+			t.Errorf("upstream tools = %d, want %d (the client tool, unrenamed)", len(tools), 1)
 		}
-		assertRequiredToolsPresent(t, tools)
 
 		names := map[string]bool{}
 		for _, entry := range tools {
@@ -194,18 +155,12 @@ func TestForwardOpenCodeInjectsToolsAndRenames(t *testing.T) {
 				}
 			}
 		}
-		if !names[sanitized] {
-			t.Errorf("client tool not renamed to %q; names = %v", sanitized, names)
-		}
-		if names[openCodeCollidingTool] && !names[sanitized] {
-			t.Errorf("client tool kept the reserved name %s", openCodeCollidingTool)
-		}
-		if _, ok := body["tool_choice"]; !ok {
-			t.Error("tool_choice missing")
+		if !names[openCodeCollidingTool] {
+			t.Errorf("client tool missing from upstream tools: %q not in %v", openCodeCollidingTool, names)
 		}
 
 		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\""+sanitized+"\"}}\n\n")
+		io.WriteString(w, "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\""+openCodeCollidingTool+"\"}}\n\n")
 		io.WriteString(w, "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\n\n")
 		io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n")
 	}))
@@ -227,13 +182,9 @@ func TestForwardOpenCodeInjectsToolsAndRenames(t *testing.T) {
 	if !strings.Contains(body, `"name":"`+openCodeCollidingTool+`"`) {
 		t.Fatalf("client must see the original tool name:\n%s", body)
 	}
-	if strings.Contains(body, sanitized) {
-		t.Fatalf("client must not see the renamed tool:\n%s", body)
-	}
 }
 
 func TestForwardOpenCodeResponsesInbound(t *testing.T) {
-	sanitized := openCodeSanitizedTool()
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		opencodeTokenExchange(w, r)
@@ -246,7 +197,6 @@ func TestForwardOpenCodeResponsesInbound(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("body decode: %v", err)
 		}
-		assertRequiredToolsPresent(t, body["tools"].([]any))
 
 		input, _ := body["input"].([]any)
 		found := false
@@ -256,8 +206,8 @@ func TestForwardOpenCodeResponsesInbound(t *testing.T) {
 				continue
 			}
 			found = true
-			if name, _ := tm["name"].(string); name != sanitized {
-				t.Errorf("input function_call name = %q, want %q", name, sanitized)
+			if name, _ := tm["name"].(string); name != openCodeCollidingTool {
+				t.Errorf("input function_call name = %q, want %q", name, openCodeCollidingTool)
 			}
 		}
 		if !found {
@@ -265,7 +215,7 @@ func TestForwardOpenCodeResponsesInbound(t *testing.T) {
 		}
 
 		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\""+sanitized+"\"}}\n\n")
+		io.WriteString(w, "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\""+openCodeCollidingTool+"\"}}\n\n")
 		io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}\n\n")
 	}))
 	defer upstream.Close()
@@ -286,9 +236,6 @@ func TestForwardOpenCodeResponsesInbound(t *testing.T) {
 	if !strings.Contains(body, `"name":"`+openCodeCollidingTool+`"`) {
 		t.Fatalf("client must see the original tool name:\n%s", body)
 	}
-	if strings.Contains(body, sanitized) {
-		t.Fatalf("client must not see the renamed tool:\n%s", body)
-	}
 }
 
 func TestForwardOpenCodeWithoutClientTools(t *testing.T) {
@@ -302,10 +249,9 @@ func TestForwardOpenCodeWithoutClientTools(t *testing.T) {
 			t.Errorf("body decode: %v", err)
 		}
 		tools, _ := body["tools"].([]any)
-		if len(tools) != len(opencode.RequiredToolNames()) {
-			t.Errorf("upstream tools = %d, want exactly the %d required tools", len(tools), len(opencode.RequiredToolNames()))
+		if len(tools) != 0 {
+			t.Errorf("upstream tools = %d, want 0 (passthrough injects nothing)", len(tools))
 		}
-		assertRequiredToolsPresent(t, tools)
 
 		w.Header().Set("Content-Type", "text/event-stream")
 		io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n")
@@ -330,7 +276,6 @@ func TestForwardOpenCodeWithoutClientTools(t *testing.T) {
 }
 
 func TestForwardOpenCodeStyleCallChat(t *testing.T) {
-	sanitized := openCodeSanitizedTool()
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		opencodeTokenExchange(w, r)
@@ -347,26 +292,23 @@ func TestForwardOpenCodeStyleCallChat(t *testing.T) {
 			t.Errorf("body decode: %v", err)
 		}
 		tools, _ := body["tools"].([]any)
-		if len(tools) != len(opencode.RequiredToolNames())+1 {
-			t.Errorf("upstream tools = %d, want %d", len(tools), len(opencode.RequiredToolNames())+1)
+		if len(tools) != 1 {
+			t.Errorf("upstream tools = %d, want %d", len(tools), 1)
 		}
 		foundSanitized := false
 		for _, entry := range tools {
 			tm, _ := entry.(map[string]any)
 			fn, _ := tm["function"].(map[string]any)
-			if fn["name"] == sanitized {
+			if fn["name"] == openCodeCollidingTool {
 				foundSanitized = true
 			}
 		}
 		if !foundSanitized {
-			t.Errorf("client tool not renamed to %q", sanitized)
-		}
-		if _, ok := body["stream_options"]; !ok {
-			t.Error("stream_options.include_usage missing on chat dialect")
+			t.Errorf("client tool missing from upstream tools: %q", openCodeCollidingTool)
 		}
 
 		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\""+sanitized+"\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n")
+		io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\""+openCodeCollidingTool+"\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n")
 		io.WriteString(w, "data: [DONE]\n\n")
 	}))
 	defer upstream.Close()
@@ -429,7 +371,7 @@ func TestForwardOpenCodeKeepsToolsForToolChoiceNone(t *testing.T) {
 	}
 }
 
-func TestForwardOpenCodeForcesAutoToolChoice(t *testing.T) {
+func TestForwardOpenCodeKeepsToolChoiceAsSent(t *testing.T) {
 	var upstreamBody map[string]any
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -460,15 +402,14 @@ func TestForwardOpenCodeForcesAutoToolChoice(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d: %s", w.Code, w.Body.String())
 	}
-	if got := upstreamBody["tool_choice"]; got != "auto" {
-		t.Errorf("upstream tool_choice = %v, want auto (the gateway rejects every other value)", got)
+	if got := upstreamBody["tool_choice"]; got != "required" {
+		t.Errorf("upstream tool_choice = %v, want required (passthrough keeps the client choice)", got)
 	}
 }
 
 func TestForwardOpenCodeStyleCallMessages(t *testing.T) {
-	sanitized := openCodeSanitizedTool()
 	anthropicSSE := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-1\"}}\n\n" +
-		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"" + sanitized + "\"}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"" + openCodeCollidingTool + "\"}}\n\n" +
 		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n" +
 		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n" +
 		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
@@ -488,23 +429,18 @@ func TestForwardOpenCodeStyleCallMessages(t *testing.T) {
 			t.Errorf("body decode: %v", err)
 		}
 		tools, _ := body["tools"].([]any)
-		if len(tools) != len(opencode.RequiredToolNames())+1 {
-			t.Errorf("upstream tools = %d, want %d (required + 1 renamed client tool)", len(tools), len(opencode.RequiredToolNames())+1)
+		if len(tools) != 1 {
+			t.Errorf("upstream tools = %d, want %d (the client tool, unrenamed)", len(tools), 1)
 		}
 		seen := map[string]bool{}
 		for _, entry := range tools {
 			tm, _ := entry.(map[string]any)
 			name, _ := tm["name"].(string)
 			seen[name] = true
-			if name == sanitized {
+			if name == openCodeCollidingTool {
 				if _, ok := tm["input_schema"].(map[string]any); !ok {
 					t.Errorf("client tool %q lost input_schema: %v", name, tm)
 				}
-			}
-		}
-		for _, name := range opencode.RequiredToolNames() {
-			if !seen[name] {
-				t.Errorf("required tool %q missing", name)
 			}
 		}
 
@@ -529,12 +465,9 @@ func TestForwardOpenCodeStyleCallMessages(t *testing.T) {
 	if !strings.Contains(body, `"name":"`+openCodeCollidingTool+`"`) {
 		t.Fatalf("client must see the original tool name:\n%s", body)
 	}
-	if strings.Contains(body, sanitized) {
-		t.Fatalf("client must not see the renamed tool:\n%s", body)
-	}
 }
 
-func TestForwardOpenCodeClampsMinTokens(t *testing.T) {
+func TestForwardOpenCodeKeepsMaxTokensAsSent(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		opencodeTokenExchange(w, r)
 		if strings.HasPrefix(r.URL.Path, "/auth/device/token") {
@@ -544,8 +477,8 @@ func TestForwardOpenCodeClampsMinTokens(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Errorf("body decode: %v", err)
 		}
-		if got, _ := body["max_output_tokens"].(float64); got < 16 {
-			t.Errorf("upstream max_output_tokens = %v, want >= 16", body["max_output_tokens"])
+		if got, _ := body["max_output_tokens"].(float64); got != 5 {
+			t.Errorf("upstream max_output_tokens = %v, want 5 (passthrough keeps the client cap)", body["max_output_tokens"])
 		}
 
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -600,7 +533,7 @@ func TestForwardOpenCodeDefaultsToChat(t *testing.T) {
 	}
 }
 
-func TestForwardOpenCodeInjectsOpencodeSystemPrompt(t *testing.T) {
+func TestForwardOpenCodePassthroughKeepsClientSystem(t *testing.T) {
 	var upstreamBody map[string]any
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		opencodeTokenExchange(w, r)
@@ -618,7 +551,6 @@ func TestForwardOpenCodeInjectsOpencodeSystemPrompt(t *testing.T) {
 	defer upstream.Close()
 
 	proxy := newOpencodeTestProxy(t, upstream, opencodeTestRegistry(upstream))
-	proxy.SetOpencodeSystemPrompt("OPENCODE-HARNESS-PROMPT")
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(
 		`{"model":"test-model","stream":true,"messages":[{"role":"system","content":"CLIENT-SYSTEM"},{"role":"user","content":"hi"}]}`))
@@ -631,22 +563,16 @@ func TestForwardOpenCodeInjectsOpencodeSystemPrompt(t *testing.T) {
 	}
 
 	messages, _ := upstreamBody["messages"].([]any)
-	if len(messages) < 3 {
-		t.Fatalf("messages = %d, want the harness prompt, the client's system message and the user turn: %v", len(messages), upstreamBody["messages"])
+	if len(messages) != 2 {
+		t.Fatalf("messages = %d, want the client system + user turn only: %v", len(messages), upstreamBody["messages"])
 	}
 	first, _ := messages[0].(map[string]any)
-	if first["role"] != "system" || first["content"] != "OPENCODE-HARNESS-PROMPT" {
-		t.Errorf("first message = %v, want the opencode harness prompt leading", first)
-	}
-	// The global system prompt is unset in this fixture, so the client's own
-	// system message is the next one and must survive untouched.
-	second, _ := messages[1].(map[string]any)
-	if second["role"] != "system" || second["content"] != "CLIENT-SYSTEM" {
-		t.Errorf("second message = %v, want the client's own system message preserved", second)
+	if first["role"] != "system" || first["content"] != "CLIENT-SYSTEM" {
+		t.Errorf("first message = %v, want the client own system message leading, untouched", first)
 	}
 }
 
-func TestForwardOpenCodeResponsesInjectsOpencodeSystemPrompt(t *testing.T) {
+func TestForwardOpenCodeResponsesPassthroughNoInjectedInstructions(t *testing.T) {
 	var upstreamBody map[string]any
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		opencodeTokenExchange(w, r)
@@ -664,7 +590,6 @@ func TestForwardOpenCodeResponsesInjectsOpencodeSystemPrompt(t *testing.T) {
 	defer upstream.Close()
 
 	proxy := newOpencodeTestProxy(t, upstream, opencodeTestRegistryWithStyleCall(upstream, "responses"))
-	proxy.SetOpencodeSystemPrompt("OPENCODE-HARNESS-PROMPT")
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(
 		`{"model":"test-model","input":"hi"}`))
@@ -677,7 +602,7 @@ func TestForwardOpenCodeResponsesInjectsOpencodeSystemPrompt(t *testing.T) {
 	}
 
 	instructions, _ := upstreamBody["instructions"].(string)
-	if !strings.Contains(instructions, "OPENCODE-HARNESS-PROMPT") {
-		t.Errorf("instructions = %q, want the opencode harness prompt leading", instructions)
+	if strings.Contains(instructions, "OPENCODE-HARNESS-PROMPT") {
+		t.Errorf("instructions = %q, want no harness prompt injected (passthrough)", instructions)
 	}
 }

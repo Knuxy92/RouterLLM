@@ -3,21 +3,13 @@ package services
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
-	"os"
-	"strconv"
 	"strings"
-	"time"
 
 	"routerllm/internal/adapter"
 	"routerllm/internal/opencode"
 	"routerllm/internal/provider"
 )
-
-// openCodeTokenKeys lists the token-cap fields the OpenCode gateway floor
-// applies to, across every inbound dialect.
-var openCodeTokenKeys = []string{"max_tokens", "max_completion_tokens", "max_output_tokens"}
 
 // opencodeBindingKey is the server/org pair a pool key was first seen with.
 // The pool keys are the original refresh tokens, but rotation re-files them
@@ -117,114 +109,30 @@ func (p *Proxy) pruneOpencodeManagers(reg *provider.Registry) {
 // The gateway rejects requests without its own tool set, so the required tools
 // are injected and client tools whose names collide with them are renamed
 // (restored on the way back).
-func (p *Proxy) translateOpenCodeRoute(route provider.Route, path string, routeBody map[string]any, forbidToolUse bool) (map[string]string, []byte, string, error) {
+func (p *Proxy) translateOpenCodeRoute(route provider.Route, path string, routeBody map[string]any) ([]byte, string, error) {
 	if path == "/v1/responses" {
-		applyLegacyDefaults(routeBody, route.Defaults)
-		reverse := renameReservedResponsesNames(routeBody, openCodeReservedTools)
-		injectMissingResponsesTools(routeBody, openCodeResponsesTools())
-		if forbidToolUse {
-			// Keep the tools key — deleting it draws the gateway's soft 429
-			// FreeUsageLimitError — and pass the "none" choice through instead.
-			routeBody["tool_choice"] = "none"
-		}
+		// Native Responses passthrough: model swap only.
 		routeBody["model"] = route.ModelName
-
 		reqBody, err := json.Marshal(routeBody)
 
-		return reverse, reqBody, path, err
+		return reqBody, path, err
 	}
 
-	canonicalizeReasoning(routeBody, route.Defaults)
-	reverse := renameReservedToolNames(routeBody, openCodeReservedTools)
-	injectMissingTools(routeBody, opencode.RequiredTools())
-	if forbidToolUse {
-		// Same rule: the tools stay, the "none" choice passes through.
-		routeBody["tool_choice"] = "none"
-	}
-	routeBody["model"] = route.ModelName
-
-	reqBody, reqPath, err := adapter.TranslateResponsesRequest(routeBody, route.ModelName)
-
-	return reverse, reqBody, reqPath, err
-}
-
-// clientForbidsToolUse reports whether the client sent tool_choice "none".
-func clientForbidsToolUse(routeBody map[string]any) bool {
-	choice, ok := routeBody["tool_choice"].(string)
-
-	return ok && choice == "none"
-}
-
-// forceAutoToolChoice rewrites the tool_choice values the OpenCode gateway
-// rejects — everything except "auto" and "none", both of which pass through.
-// It returns a description of what it replaced for the log line, or an empty
-// string when nothing needed rewriting.
-func forceAutoToolChoice(routeBody map[string]any) string {
-	choice, ok := routeBody["tool_choice"]
-	if !ok {
-		return ""
-	}
-	if text, isText := choice.(string); isText && (text == "auto" || text == "none") {
-		return ""
-	}
-
-	routeBody["tool_choice"] = "auto"
-
-	return fmt.Sprintf("%v", choice)
+	return adapter.TranslateResponsesRequest(routeBody, route.ModelName)
 }
 
 // openCodeReservedTools holds the tool names the OpenCode gateway injects
 // itself; client tools using them are renamed per request.
-var openCodeReservedTools = func() map[string]bool {
-	reserved := make(map[string]bool)
-	for _, name := range opencode.RequiredToolNames() {
-		reserved[name] = true
-	}
-
-	return reserved
-}()
 
 // openCodeResponsesTools returns the required tools in the flat Responses
 // shape, fresh maps each call.
-func openCodeResponsesTools() []map[string]any {
-	chat := opencode.RequiredTools()
-	flat := make([]map[string]any, 0, len(chat))
-	for _, entry := range chat {
-		if tool, ok := chatToolToResponsesTool(entry); ok {
-			flat = append(flat, tool)
-		}
-	}
-
-	return flat
-}
 
 // openCodeAnthropicTools returns the required tools in the Anthropic
 // definition shape, fresh maps each call.
-func openCodeAnthropicTools() []map[string]any {
-	chat := opencode.RequiredTools()
-	anthropic := make([]map[string]any, 0, len(chat))
-	for _, entry := range chat {
-		if tool, ok := chatToolToAnthropicTool(entry); ok {
-			anthropic = append(anthropic, tool)
-		}
-	}
-
-	return anthropic
-}
 
 // openCodeMinMaxTokens is the gateway's floor: max token caps below it are
 // rejected with "The number must be `>= 16`" (the admin test panel's clamp
 // happily lets 1-15 through).
-const openCodeMinMaxTokens = 16
-
-// clampOpenCodeMaxTokens raises any present token-cap key to the gateway floor.
-func clampOpenCodeMaxTokens(body map[string]any, keys ...string) {
-	for _, key := range keys {
-		if v, ok := body[key].(float64); ok && v < openCodeMinMaxTokens {
-			body[key] = float64(openCodeMinMaxTokens)
-		}
-	}
-}
 
 // clientOpenCodeIdentity extracts the genuine client's session and
 // identity headers from the inbound request. A real OpenCode client sends
@@ -265,72 +173,5 @@ func clientOpenCodeIdentity(r *http.Request) (string, opencode.ClientIdentity) {
 	if v := strings.TrimSpace(r.Header.Get("X-Opencode-Parent-Session-Id")); strings.HasPrefix(v, "ses_") {
 		identity.ParentSessionID = v
 	}
-	if identity.Project == "" {
-		// Identity-less clients: use the operator-configured synthetic project
-		// (OPENCODE_SYNTHETIC_PROJECT). With it set, genuineOpenCodeClient
-		// treats the request as native-shaped and the caller mints a fresh
-		// session per send — pinning one session exhausts its quota within a
-		// single request (429 in ~475ms), while a fresh one registers on its
-		// first call.
-		identity.Project = strings.TrimSpace(os.Getenv("OPENCODE_SYNTHETIC_PROJECT"))
-	}
-
 	return sessionID, identity
-}
-
-// genuineOpenCodeClient reports whether the inbound request carries a
-// genuine OpenCode client's identity: a stable ses_ session id and a
-// project id. Such clients already speak the gateway's native shape
-// (system prompt, tools, affinity), so their bodies pass through without
-// reshaping; reshaped first requests cannot register a fresh session
-// affinity with the gateway and draw a soft 429 on every egress bucket.
-func genuineOpenCodeClient(r *http.Request) bool {
-	sessionID, identity := clientOpenCodeIdentity(r)
-	if sessionID != "" && identity.Project != "" {
-		return true
-	}
-	return sessionID == "" && strings.TrimSpace(os.Getenv("OPENCODE_SYNTHETIC_PROJECT")) != ""
-}
-
-// openCodeFreeLimitDefaultWait paces free-limit retries when the gateway
-// sends no usable Retry-After. Real 429s observed live carry ~3600-4300s;
-// the default only governs header-less (e.g. synthetic) responses.
-const openCodeFreeLimitDefaultWait = time.Minute
-
-// openCodeRetryWait reads the gateway's Retry-After (delta-seconds or
-// HTTP-date) verbatim — deliberately unclamped, unlike the Kilo policy: the
-// free-tier window is on the order of an hour, and sleeping less than the
-// advertised window only buys another refused attempt. A missing,
-// unparseable, or non-positive header falls back to the default wait.
-func openCodeRetryWait(header http.Header) time.Duration {
-	if header != nil {
-		if value := strings.TrimSpace(header.Get("Retry-After")); value != "" {
-			if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds > 0 {
-				return time.Duration(seconds) * time.Second
-			}
-			if when, err := http.ParseTime(value); err == nil {
-				if wait := time.Until(when); wait > 0 {
-					return wait
-				}
-			}
-		}
-	}
-
-	return openCodeFreeLimitDefaultWait
-}
-
-func mergeToolNameRestore(dst, src map[string]string) map[string]string {
-	if len(src) == 0 {
-		return dst
-	}
-	if len(dst) == 0 {
-		return src
-	}
-	for k, v := range src {
-		if _, ok := dst[k]; !ok {
-			dst[k] = v
-		}
-	}
-
-	return dst
 }

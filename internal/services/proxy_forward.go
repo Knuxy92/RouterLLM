@@ -67,11 +67,6 @@ func (p *Proxy) Forward(path string, w http.ResponseWriter, r *http.Request) {
 // Returns (nil, nil, error) for pre-request failures (model not found,
 // keys exhausted, cancelled).
 func (p *Proxy) ForwardRaw(path string, r *http.Request, body map[string]any) (*http.Response, *provider.Route, map[string]string, error) {
-	genuine := genuineOpenCodeClient(r)
-	if !genuine {
-		p.injectSystemPrompt(body)
-	}
-
 	modelName, _ := body["model"].(string)
 
 	// The request as the router settled on it: an /v1/messages body has been
@@ -110,6 +105,21 @@ func (p *Proxy) ForwardRaw(path string, r *http.Request, body map[string]any) (*
 		p.log.Printf("%s model=%s routes=%d request_id=%s", path, modelName, len(routes), requestID(r))
 	}
 
+	// Snapshot the body exactly as the client sent it. OpenCode routes are
+	// passthrough: the gateway scores the request shape, so they forward this
+	// snapshot (model rename aside) while other routes use the injected body.
+	originalBody := cloneBody(body)
+	hasNonOpenCodeRoute := false
+	for _, route := range routes {
+		if route.Provider.Style != "opencode" {
+			hasNonOpenCodeRoute = true
+			break
+		}
+	}
+	if hasNonOpenCodeRoute {
+		p.injectSystemPrompt(body)
+	}
+
 	started := time.Now()
 	trace := traceFromContext(r.Context())
 	var attempts []telemetry.Attempt
@@ -122,8 +132,11 @@ func (p *Proxy) ForwardRaw(path string, r *http.Request, body map[string]any) (*
 	for _, route := range routes {
 		pv := route.Provider
 		routeBody := cloneBody(body)
+		if pv.Style == "opencode" {
+			routeBody = cloneBody(originalBody)
+		}
 
-		reqBody, reqPath, sessionID, toolNameRestore, err := p.translateRoute(pv, route, path, routeBody, genuine)
+		reqBody, reqPath, sessionID, toolNameRestore, err := p.translateRoute(pv, route, path, routeBody)
 		if err != nil {
 			if !errors.Is(err, errTooManyTools) {
 				err = fmt.Errorf("failed to encode body for %s: %w", pv.Name, err)
@@ -211,8 +224,26 @@ func (p *Proxy) ForwardRaw(path string, r *http.Request, body map[string]any) (*
 // dialect). Shared by ForwardRaw and the admin test runner. The returned
 // reverse map restores sanitized tool names on the way back; it is nil when the
 // leg leaves tool names untouched.
-func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path string, routeBody map[string]any, genuine bool) (reqBody []byte, reqPath string, sessionID string, toolNameRestore map[string]string, err error) {
-	if dedupe := route.DedupeTools || p.dedupeTools.Load(); !genuine && (dedupe || route.SanitizeToolNames) {
+func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path string, routeBody map[string]any) (reqBody []byte, reqPath string, sessionID string, toolNameRestore map[string]string, err error) {
+	// OpenCode legs are passthrough: the gateway scores the request shape
+	// (system prompt, tools, identity), so the body goes upstream exactly as
+	// the client shaped it. The only rewrite is the route model name;
+	// messages/responses legs keep protocol translation only.
+	if pv.Style == "opencode" {
+		switch route.Dialect() {
+		case "chat":
+			routeBody["model"] = route.ModelName
+			reqBody, err = json.Marshal(routeBody)
+			reqPath = "/v1/chat/completions"
+		case "messages":
+			reqBody, reqPath, err = adapter.TranslateRequestWithResolver(routeBody, route.ModelName, p.mediaResolver(pv))
+		default: // responses
+			reqBody, reqPath, err = p.translateOpenCodeRoute(route, path, routeBody)
+		}
+		return reqBody, reqPath, sessionID, nil, err
+	}
+
+	if dedupe := route.DedupeTools || p.dedupeTools.Load(); pv.Style != "opencode" && (dedupe || route.SanitizeToolNames) {
 		restore, dropped := processToolNames(routeBody, dedupe, route.SanitizeToolNames)
 		if dropped > 0 {
 			p.log.Printf("route %s/%s: dropped %d duplicate tool definition(s)", route.ModelName, pv.Name, dropped)
@@ -222,7 +253,7 @@ func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path
 		}
 	}
 
-	if !genuine && (route.ClampToolSchemas || p.clampTools.Load()) {
+	if pv.Style != "opencode" && (route.ClampToolSchemas || p.clampTools.Load()) {
 		budget := p.schemaDepthBudget()
 		if clamped := clampToolSchemaDepths(routeBody, budget); len(clamped) > 0 {
 			p.log.Printf("route %s/%s: flattened %d tool schema(s) deeper than %d levels: %s", route.ModelName, pv.Name, len(clamped), budget, describeClampedTools(clamped))
@@ -236,98 +267,6 @@ func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path
 		if tools, ok := routeBody["tools"].([]any); ok && len(tools) > limit {
 			return nil, "", "", nil, fmt.Errorf("%w: %d tools exceeds the alysis gateway limit of %d (provider %s) — disable some MCP servers or route the model elsewhere", errTooManyTools, len(tools), limit, pv.Name)
 		}
-	}
-
-	// OpenCode legs dispatch per-leg on stylecall (the gateway serves chat,
-	// responses and messages models), with the required-tool injection and
-	// reserved-name rename applied on every dialect.
-	if pv.Style == "opencode" {
-		// The gateway rejects token caps below 16, which the admin test panel
-		// happily lets through.
-		clampOpenCodeMaxTokens(routeBody, openCodeTokenKeys...)
-
-		// The gateway also checks the system prompt: only requests carrying
-		// its harness prompt (an <env> block holding "Working directory:")
-		// pass, so the captured harness prompt leads when configured.
-		p.injectOpenCodeSystemPrompt(routeBody)
-
-		// The gateway accepts only "auto"; "none" is honoured further down, once
-		// the required tool set has been injected.
-		forbidToolUse := clientForbidsToolUse(routeBody)
-		if replaced := forceAutoToolChoice(routeBody); replaced != "" {
-			p.log.Printf("route %s/%s: tool_choice %s rewritten to auto — the gateway rejects every other value", route.ModelName, pv.Name, replaced)
-		}
-		switch route.Dialect() {
-		case "chat":
-			// Representative-tool mode collapses a large native tool surface
-			// into a catalog + one execute call; a CLI-like request (its own
-			// execute tool) passes through untouched.
-			if !genuine && repToolsEnabled() && !bodyHasGenuineHarness(routeBody) {
-				if collapsed, ok := collapseRepTools(routeBody); ok {
-					p.log.Printf("route %s/%s: collapsed %d client tool(s) into the representative execute tool", route.ModelName, pv.Name, collapsed)
-				}
-			}
-			if !genuine {
-				restore := renameReservedToolNames(routeBody, openCodeReservedTools)
-				toolNameRestore = mergeToolNameRestore(toolNameRestore, restore)
-				injectMissingTools(routeBody, opencode.RequiredTools())
-			}
-			// tool_choice "none" passes through as the client sent it. Never
-			// delete the tools key: a request without `tools` draws the
-			// gateway's soft 429 FreeUsageLimitError instead of an answer.
-			routeBody["model"] = route.ModelName
-			if !genuine && pv.ReasoningStyle == "raw" {
-				applyLegacyDefaults(routeBody, route.Defaults)
-			} else if !genuine {
-				if notice := canonicalizeReasoning(routeBody, route.Defaults); notice != "" {
-					p.log.Printf("route %s/%s: %s — ignored", route.ModelName, pv.Name, notice)
-				}
-				applyReasoningDialect(routeBody, pv.ReasoningStyle)
-			}
-			p.injectStreamUsage(routeBody, path)
-			reqBody, err = json.Marshal(routeBody)
-			reqPath = "/v1/chat/completions"
-		case "messages":
-			canonicalizeReasoning(routeBody, route.Defaults)
-			restore := renameReservedToolNames(routeBody, openCodeReservedTools)
-			toolNameRestore = mergeToolNameRestore(toolNameRestore, restore)
-			reqBody, reqPath, err = adapter.TranslateRequestWithResolver(routeBody, route.ModelName, p.mediaResolver(pv))
-			if err != nil {
-				return reqBody, reqPath, sessionID, toolNameRestore, err
-			}
-
-			var doc map[string]any
-			if err := json.Unmarshal(reqBody, &doc); err != nil {
-				return nil, "", "", toolNameRestore, err
-			}
-			// Client declarations were already renamed above, so converting
-			// them cannot collide with the required tools injected here.
-			if clientTools, ok := routeBody["tools"].([]any); ok {
-				for _, entry := range clientTools {
-					entryMap, ok := entry.(map[string]any)
-					if !ok {
-						continue
-					}
-					if tool, ok := chatToolToAnthropicTool(entryMap); ok {
-						injectMissingAnthropicTools(doc, []map[string]any{tool})
-					}
-				}
-			}
-			injectMissingAnthropicTools(doc, openCodeAnthropicTools())
-			// Same rule as the chat branch: the tools stay, the choice goes
-			// none — deleting the tool surface trips the gateway's soft 429.
-			if forbidToolUse {
-				doc["tool_choice"] = map[string]any{"type": "none"}
-			}
-			reqBody, err = json.Marshal(doc)
-		default: // responses
-			restore, reqBytes, reqPath2, err2 := p.translateOpenCodeRoute(route, path, routeBody, forbidToolUse)
-			toolNameRestore = mergeToolNameRestore(toolNameRestore, restore)
-
-			return reqBytes, reqPath2, "", toolNameRestore, err2
-		}
-
-		return reqBody, reqPath, sessionID, toolNameRestore, err
 	}
 
 	switch route.Dialect() {
@@ -666,7 +605,7 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 	pv.RecordRequest()
 	var lastStatus int
 	var lastErrBody []byte
-	// Egress hunting lives in the opencode 429 branch (proxy_opencode_hunt.go).
+	// OpenCode 429 handling lives in the retry loop below.
 
 	// One user send keeps one OpenCode session across every key attempt and
 	// retry — the native CLI never rotates the session mid-conversation.
@@ -752,7 +691,7 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 				if key == opencodeAnonKey {
 					// Anonymous attempt: the CLI's placeholder credential,
 					// identity headers only — no Console exchange happens.
-					opencode.SetHeadersIdentity(req.Header, opencodeSessionID, opencode.NewRequestID(), "", clientIdentity)
+					opencode.SetHeadersIdentity(req.Header, opencodeSessionID, "", clientIdentity)
 					req.Header.Set("Authorization", "Bearer "+opencodeAnonKey)
 				} else {
 					// The key pool carries account refresh tokens, never the api_key
@@ -767,7 +706,7 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 						pv.Keys.MarkDead(key)
 						break
 					}
-					opencode.SetHeadersIdentity(req.Header, opencodeSessionID, opencode.NewRequestID(), orgID, clientIdentity)
+					opencode.SetHeadersIdentity(req.Header, opencodeSessionID, orgID, clientIdentity)
 					req.Header.Set("Authorization", "Bearer "+token)
 				}
 			} else if pv.Style == "kilo" {
@@ -904,83 +843,22 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 				break
 			}
 
-			// The OpenCode gateway answers both real free-tier exhaustion and
-			// its soft shape rejection with the same 429 FreeUsageLimitError,
-			// carrying a Retry-After on the order of an hour. A spent bucket
-			// refills with time, so instead of failing the request the proxy
-			// waits the advertised window and retries the same credential,
-			// repeating until the attempt succeeds or the client disconnects
-			// (the request context is the bound). Two cases keep the old
-			// immediate move: a bolt anonymous attempt with a live login pool
-			// falls through to that pool at once, and a 429 whose body is not
-			// the free-tier limit keeps the cooldown behaviour.
 			if pv.Style == "opencode" && r2.StatusCode == http.StatusTooManyRequests {
-				eb := ReadErrorBody(r2.Body)
-				r2.Body.Close()
-				// A spent free-tier bucket is per egress network, not per
-				// account: reconnecting WARP moves the whole leg onto a fresh
-				// bucket, so the same key can retry immediately. Hunt for an
-				// open bucket instead of retrying the real prompt blind: the
-				// hunt (single-flight across sends) marks spent buckets,
-				// rotates, recycles the relay child, and screens each new
-				// bucket with a tiny probe through the relay — unlimited
-				// rotations until a probe passes or the client disconnects.
-				// The hunt is not a transient retry — the retry counter
-				// stays where it was so the normal backoff budget is
-				// untouched. A bolt anonymous attempt with a live pool keeps
-				// a single hunted rotation before falling through to it.
-				if rotator := p.warpRotatorInstance(); rotator != nil {
-					maxRotations := -1
-					if key == opencodeAnonKey && pv.Keys.AliveCount() > 0 {
-						maxRotations = 1
-					}
-					outcome, rotations := p.huntOpenEgress(r.Context(), pv, key, call, opencodeSessionID, clientIdentity, rotator.Status().Bucket, maxRotations)
-					if outcome == huntCancelled {
-						lastStatus = r2.StatusCode
-						lastErrBody = eb
-						return nil, lastStatus, lastErrBody, true
-					}
-					if outcome == huntFresh {
-						p.log.Printf("opencode 429 via %s — fresh warp egress %s after %d rotation(s) (probe ok), retrying", pv.Name, p.warpBucket(), rotations)
-						retry--
-						continue
-					}
-				}
 				if key == opencodeAnonKey && pv.Keys.AliveCount() > 0 {
 					// Bolt with a live login pool: fall through to it now
-					// instead of waiting out the anonymous bucket.
+					// instead of staying on the anonymous credential.
+					eb := ReadErrorBody(r2.Body)
+					r2.Body.Close()
 					p.logResp(fmt.Sprintf("opencode anonymous usage-limited via %s", pv.Name), r2, eb)
 					lastStatus = r2.StatusCode
 					lastErrBody = eb
 					break
 				}
-				if bytes.Contains(eb, []byte("FreeUsageLimitError")) {
-					wait := openCodeRetryWait(r2.Header)
-					if key == opencodeAnonKey {
-						p.logResp(fmt.Sprintf("opencode anonymous usage-limited via %s", pv.Name), r2, eb)
-					} else {
-						p.logResp(fmt.Sprintf("key %s usage-limited via %s", maskKey(key), pv.Name), r2, eb)
-					}
-					lastStatus = r2.StatusCode
-					lastErrBody = eb
-					p.log.Printf("opencode free-limit via %s — waiting %v before retrying the same credential", pv.Name, wait)
-					if p.sleepFor(r.Context(), wait) {
-						return nil, lastStatus, lastErrBody, true
-					}
-					retry--
-					continue
-				}
-				if key == opencodeAnonKey {
-					p.logResp(fmt.Sprintf("opencode anonymous usage-limited via %s", pv.Name), r2, eb)
-					lastStatus = r2.StatusCode
-					lastErrBody = eb
-					break
-				}
-				p.logResp(fmt.Sprintf("key %s usage-limited via %s, cooling down", maskKey(key), pv.Name), r2, eb)
-				lastStatus = r2.StatusCode
-				lastErrBody = eb
-				pv.Keys.MarkDead(key)
-				break
+				// Otherwise fall through to the transient handling below:
+				// quota exhaustion is per egress/model, not a dead key, and
+				// waiting out the advertised Retry-After window (or hunting
+				// fresh egress buckets with probe requests) only stalls the
+				// client. The normal retry budget applies.
 			}
 
 			if transientStatuses[r2.StatusCode] {
@@ -1177,50 +1055,6 @@ func (p *Proxy) sleepFor(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-// genuineHarnessMarker is the opening line of the OpenCode CLI's own
-// system prompt. A client already carrying it (a real CLI/Rune request
-// routed through the router) keeps its system exactly as sent: prepending
-// our captured prompts changes the request shape the gateway scores and
-// measurably costs quota on buckets a genuine request passes.
-const genuineHarnessMarker = "You are an AI agent running in OpenCode"
-
-func bodyHasGenuineHarness(body map[string]any) bool {
-	if s, ok := body["instructions"].(string); ok && strings.Contains(s, genuineHarnessMarker) {
-		return true
-	}
-	msgs, _ := body["messages"].([]any)
-	for _, m := range msgs {
-		mm, ok := m.(map[string]any)
-		if !ok || (mm["role"] != "system" && mm["role"] != "developer") {
-			continue
-		}
-		if textContainsMarker(mm["content"], genuineHarnessMarker) {
-			return true
-		}
-	}
-
-	return false
-}
-
-func textContainsMarker(v any, needle string) bool {
-	switch t := v.(type) {
-	case string:
-		return strings.Contains(t, needle) || (strings.Contains(t, "<env>") && strings.Contains(t, "Working directory:"))
-	case []any:
-		for _, part := range t {
-			if textContainsMarker(part, needle) {
-				return true
-			}
-		}
-	case map[string]any:
-		if s, ok := t["text"].(string); ok && textContainsMarker(s, needle) {
-			return true
-		}
-	}
-
-	return false
-}
-
 // injectSystemPrompt puts the configured prompt in front of whatever the client
 // sent, in the field the inbound dialect uses for it. It is prepended on every
 // request: a client that already carries its own system prompt keeps it, below
@@ -1230,10 +1064,6 @@ func (p *Proxy) injectSystemPrompt(body map[string]any) {
 	if prompt == "" {
 		return
 	}
-	if bodyHasGenuineHarness(body) {
-		return
-	}
-
 	if _, isResponses := body["input"]; isResponses {
 		p.injectIntoInstructions(body, prompt)
 		return
@@ -1261,37 +1091,5 @@ func (p *Proxy) injectIntoInstructions(body map[string]any, prompt string) {
 
 	if p.advancedDebug {
 		p.log.Printf("injected system prompt into instructions: len=%d chars", len(prompt))
-	}
-}
-
-// injectOpenCodeSystemPrompt puts the opencode harness prompt in front of the
-// conversation on style: opencode legs. The gateway checks each request for
-// its harness prompt — an <env> block carrying "Working directory:" — and
-// answers everything else with a soft 429 FreeUsageLimitError, so the captured
-// harness prompt leads while the operator prompt (already prepended by
-// injectSystemPrompt) and the client's own system message stay below it.
-func (p *Proxy) injectOpenCodeSystemPrompt(body map[string]any) {
-	stored := p.opencodeSystemPrompt.Load()
-	if stored == nil || *stored == "" {
-		return
-	}
-	if bodyHasGenuineHarness(body) {
-		return
-	}
-	prompt := *stored
-
-	if _, isResponses := body["input"]; isResponses {
-		p.injectIntoInstructions(body, prompt)
-		return
-	}
-
-	msgs, ok := body["messages"].([]any)
-	if !ok {
-		return
-	}
-
-	body["messages"] = append([]any{map[string]any{"role": "system", "content": prompt}}, msgs...)
-	if p.advancedDebug {
-		p.log.Printf("injected opencode system prompt: len=%d chars, messages=%d", len(prompt), len(body["messages"].([]any)))
 	}
 }
