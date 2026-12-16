@@ -257,18 +257,14 @@ func clientOpenCodeIdentity(r *http.Request) (string, opencode.ClientIdentity) {
 	if v := strings.TrimSpace(r.Header.Get("X-Opencode-Parent-Session-Id")); strings.HasPrefix(v, "ses_") {
 		identity.ParentSessionID = v
 	}
-	if sessionID == "" {
-		// No client identity: mint a fresh session per request and reuse the
-		// operator-configured project (OPENCODE_SYNTHETIC_PROJECT). Pinning
-		// one session exhausts its quota within a single request (429 in
-		// ~475ms), while a fresh session registers on its first call as long
-		// as the body keeps the gateway's native shape (genuineOpenCodeClient
-		// keys off the project being set).
-		sessionID = opencode.NewSessionID()
-		identity.SessionAffinity = sessionID
-		if proj := strings.TrimSpace(os.Getenv("OPENCODE_SYNTHETIC_PROJECT")); proj != "" {
-			identity.Project = proj
-		}
+	if identity.Project == "" {
+		// Identity-less clients: use the operator-configured synthetic project
+		// (OPENCODE_SYNTHETIC_PROJECT). With it set, genuineOpenCodeClient
+		// treats the request as native-shaped and the caller mints a fresh
+		// session per send — pinning one session exhausts its quota within a
+		// single request (429 in ~475ms), while a fresh one registers on its
+		// first call.
+		identity.Project = strings.TrimSpace(os.Getenv("OPENCODE_SYNTHETIC_PROJECT"))
 	}
 
 	return sessionID, identity
@@ -282,7 +278,10 @@ func clientOpenCodeIdentity(r *http.Request) (string, opencode.ClientIdentity) {
 // affinity with the gateway and draw a soft 429 on every egress bucket.
 func genuineOpenCodeClient(r *http.Request) bool {
 	sessionID, identity := clientOpenCodeIdentity(r)
-	return sessionID != "" && identity.Project != ""
+	if sessionID != "" && identity.Project != "" {
+		return true
+	}
+	return sessionID == "" && strings.TrimSpace(os.Getenv("OPENCODE_SYNTHETIC_PROJECT")) != ""
 }
 
 // openCodeFreeLimitDefaultWait paces free-limit retries when the gateway
