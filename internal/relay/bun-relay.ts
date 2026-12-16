@@ -264,6 +264,7 @@ async function forward(req, bodyBuf) {
   try {
     res = await fetch(target, init);
   } catch (e) {
+    console.log("relay fetch failed: " + req.method + " " + target + " payload=" + (payload ? payload.length : 0) + " gz=" + gzipped + " err=" + (e && e.stack ? String(e.stack).split("\n")[0] : String(e)));
     return new Response("Bad Gateway", { status: 502 });
   }
   const respHeaders = {};
