@@ -249,9 +249,7 @@ func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path
 		// The gateway also checks the system prompt: only requests carrying
 		// its harness prompt (an <env> block holding "Working directory:")
 		// pass, so the captured harness prompt leads when configured.
-		if !genuine {
-			p.injectOpenCodeSystemPrompt(routeBody)
-		}
+		p.injectOpenCodeSystemPrompt(routeBody)
 
 		// The gateway accepts only "auto"; "none" is honoured further down, once
 		// the required tool set has been injected.
