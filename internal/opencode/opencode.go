@@ -2,13 +2,14 @@ package opencode
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
 )
 
-const UserAgent = "opencode/latest/2.3.2/cli"
+const UserAgent = "opencode/latest/2.4.5/cli"
 
 // requiredExecuteToolJSON is the Code Mode execute tool definition captured
 // from the real Rune CLI (v0.0.0-dev-1441). The gateway's structural gate
@@ -106,7 +107,12 @@ func SetHeadersIdentity(header http.Header, sessionID, requestID, orgID string, 
 	header.Set("x-opencode-request", requestID)
 	project := identity.Project
 	if project == "" {
-		project = "global"
+		// The gateway validates the project shape (64 hex, as the real
+		// client sends); the old "global" fallback drew a soft 429 in
+		// live tests (2026-12-16). Derive a stable well-formed value
+		// from the session id instead.
+		sum := sha256.Sum256([]byte(sessionID))
+		project = hex.EncodeToString(sum[:])
 	}
 	header.Set("x-opencode-project", project)
 	client := identity.Client

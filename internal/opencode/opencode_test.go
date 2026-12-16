@@ -108,16 +108,18 @@ func TestSetHeaders(t *testing.T) {
 		"X-Opencode-Session-Id": "ses_abc",
 		"X-Session-Affinity":    "ses_abc",
 		"X-Opencode-Request":    "msg_def",
-		"X-Opencode-Project":    "global",
 		"X-Opencode-Client":     "cli",
 	}
-	if len(h) != len(want)+2 { // the b3/traceparent pair rides alongside
+	if len(h) != len(want)+3 { // b3/traceparent pair and the derived project ride alongside
 		t.Fatalf("headers = %v, want exactly %d entries", h, len(want)+2)
 	}
 	for name, value := range want {
 		if got := h.Get(name); got != value {
 			t.Fatalf("%s = %q, want %q", name, got, value)
 		}
+	}
+	if got := h.Get("X-Opencode-Project"); len(got) != 64 {
+		t.Fatalf("X-Opencode-Project = %q, want 64-hex derived fallback", got)
 	}
 	// The trace pair: four-segment b3 and a root traceparent on the same
 	// trace, matching the captured CLI wire format.
