@@ -84,6 +84,7 @@ function forward(req, bodyBuf) {
     let chunkState = "size";
     let chunkRemain = 0;
     let socket = null;
+    let drainResolve = null;
 
     const finishBody = () => {
       if (finished) return;
@@ -204,12 +205,38 @@ function forward(req, bodyBuf) {
       hostname: upstreamHost,
       port: upstreamPort,
       tls: isHttps,
+      idleTimeout: 120000,
       socket: {
         open(s) {
-          s.write(buildHead(req, reqPath(req), bodyBuf ? bodyBuf.length : null));
-          if (bodyBuf && bodyBuf.length) s.write(bodyBuf);
+          // Write the body in slices and wait for drain when the socket
+          // applies backpressure: a single large write (>64KB) through
+          // Bun.connect stalls until the socket idle timeout kills the
+          // connection before the gateway ever responds (verified on the
+          // notebook: 64KB passes instantly, 131KB dies at exactly 15s).
+          const head = buildHead(req, reqPath(req), bodyBuf ? bodyBuf.length : null);
+          (async () => {
+            try {
+              s.write(head);
+              if (bodyBuf && bodyBuf.length) {
+                let off = 0;
+                while (off < bodyBuf.length) {
+                  const slice = bodyBuf.subarray(off, off + 16384);
+                  const ok = s.write(slice);
+                  off += slice.length;
+                  if (ok === false) await new Promise((res) => { drainResolve = res; });
+                }
+              }
+            } catch {}
+          })();
         },
         data(s, d) { onData(d); },
+        drain(s) {
+          if (drainResolve) {
+            const r = drainResolve;
+            drainResolve = null;
+            r();
+          }
+        },
         error(s, e) {
           if (!parsed) settle(new Response("Bad Gateway", { status: 502 }));
           else failBody(e instanceof Error ? e : new Error(String(e)));

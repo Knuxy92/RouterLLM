@@ -333,6 +333,110 @@ func TestRelayForwardsRawHeaderOrder(t *testing.T) {
 	}
 }
 
+// TestRelayForwardsLargeBody pins the chunked-write behaviour: a body
+// larger than the socket buffer must reach the upstream intact and promptly.
+// Regression: writing the whole buffered body in one Bun.connect write
+// stalls (socket dies at its idle timeout with nothing received) for bodies
+// over ~64KB, which broke large Edge prompts on the notebook while small
+// requests worked.
+func TestRelayForwardsLargeBody(t *testing.T) {
+	if !bunAvailable(t) {
+		return
+	}
+	t.Setenv(envPort, "0")
+	for _, key := range []string{"HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"} {
+		t.Setenv(key, "")
+	}
+
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upstream.Close()
+
+	const wantLen = 200 * 1024
+	type capture struct {
+		bodyLen int
+		allA    bool
+		err     error
+	}
+	captured := make(chan capture, 1)
+	go func() {
+		conn, err := upstream.Accept()
+		if err != nil {
+			captured <- capture{err: err}
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+		var buf bytes.Buffer
+		tmp := make([]byte, 8192)
+		headEnd := -1
+		contentLength := -1
+		for headEnd < 0 || buf.Len() < headEnd+contentLength {
+			n, rerr := conn.Read(tmp)
+			if rerr != nil {
+				captured <- capture{err: rerr}
+				return
+			}
+			buf.Write(tmp[:n])
+			if headEnd < 0 {
+				if idx := bytes.Index(buf.Bytes(), []byte("\r\n\r\n")); idx >= 0 {
+					headEnd = idx + 4
+					for _, line := range strings.Split(string(buf.Bytes()[:headEnd]), "\r\n") {
+						if strings.HasPrefix(strings.ToLower(line), "content-length:") {
+							contentLength, _ = strconv.Atoi(strings.TrimSpace(line[len("content-length:"):]))
+						}
+					}
+				}
+			}
+		}
+		body := buf.Bytes()[headEnd : headEnd+contentLength]
+		payload := "data: [DONE]\n\n"
+		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(payload), payload)
+		captured <- capture{bodyLen: len(body), allA: strings.Trim(string(body), "a") == ""}
+	}()
+
+	m := New(log.New(io.Discard, "", 0), io.Discard)
+	t.Cleanup(m.Stop)
+	base, err := m.Ensure(context.Background(), "http://"+upstream.Addr().String())
+	if err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, base+"/v1/chat/completions", strings.NewReader(strings.Repeat("a", wantLen)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 30 * time.Second}
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("relay large-body request: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("relay status = %d, want 200 (body %q)", resp.StatusCode, respBody)
+	}
+	if elapsed := time.Since(start); elapsed > 20*time.Second {
+		t.Fatalf("large-body forward took %v, want prompt completion (chunked writes)", elapsed)
+	}
+
+	select {
+	case got := <-captured:
+		if got.err != nil {
+			t.Fatalf("upstream capture: %v", got.err)
+		}
+		if got.bodyLen != wantLen || !got.allA {
+			t.Fatalf("upstream body len=%d allA=%v, want %d bytes intact", got.bodyLen, got.allA, wantLen)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("upstream capture timed out (large body never arrived intact)")
+	}
+}
+
 func TestStopKillsChildren(t *testing.T) {
 	if !bunAvailable(t) {
 		return
