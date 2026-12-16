@@ -199,6 +199,23 @@ func TestClientOpenCodeIdentityPreservesGenuineClient(t *testing.T) {
 	}
 }
 
+func TestClientOpenCodeIdentitySyntheticAffinityFallback(t *testing.T) {
+	t.Setenv("OPENCODE_SYNTHETIC_AFFINITY", "ses_d81690c46ffeD7e7LiYOHdG2FW")
+	t.Setenv("OPENCODE_SYNTHETIC_PROJECT", "5b421844b9280da8a739adf4b521925cfb82d975")
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(""))
+	sessionID, identity := clientOpenCodeIdentity(req)
+	if sessionID != "ses_d81690c46ffeD7e7LiYOHdG2FW" || identity.SessionAffinity != sessionID || identity.Project != "5b421844b9280da8a739adf4b521925cfb82d975" {
+		t.Fatalf("synthetic fallback = %q %+v, want configured affinity/project", sessionID, identity)
+	}
+	// Genuine client identity still wins over the synthetic fallback.
+	req.Header.Set("X-Opencode-Session-Id", "ses_d820edd22ffdv1ii2r1NQymyfz")
+	req.Header.Set("X-Opencode-Project", "9cb33c08a1f53d81899c5c7333ad5e7d60d8b919")
+	sessionID, identity = clientOpenCodeIdentity(req)
+	if sessionID != "ses_d820edd22ffdv1ii2r1NQymyfz" || identity.Project != "9cb33c08a1f53d81899c5c7333ad5e7d60d8b919" {
+		t.Fatalf("genuine identity overridden by synthetic fallback: %q %+v", sessionID, identity)
+	}
+}
+
 func TestRenameReservedKeepsMatchingExecute(t *testing.T) {
 	required := opencode.RequiredTools()
 	if len(required) != 1 {

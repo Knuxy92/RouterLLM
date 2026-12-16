@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -255,6 +256,20 @@ func clientOpenCodeIdentity(r *http.Request) (string, opencode.ClientIdentity) {
 	}
 	if v := strings.TrimSpace(r.Header.Get("X-Opencode-Parent-Session-Id")); strings.HasPrefix(v, "ses_") {
 		identity.ParentSessionID = v
+	}
+	if sessionID == "" {
+		// No genuine identity: fall back to the operator-configured synthetic
+		// affinity (a session the gateway already knows). A freshly invented
+		// affinity can never register through reshaped bodies and draws a
+		// soft 429 on every egress bucket, so synthetic clients share the
+		// configured one instead of minting a new session per send.
+		if aff := strings.TrimSpace(os.Getenv("OPENCODE_SYNTHETIC_AFFINITY")); strings.HasPrefix(aff, "ses_") {
+			sessionID = aff
+			identity.SessionAffinity = aff
+			if proj := strings.TrimSpace(os.Getenv("OPENCODE_SYNTHETIC_PROJECT")); proj != "" {
+				identity.Project = proj
+			}
+		}
 	}
 
 	return sessionID, identity
