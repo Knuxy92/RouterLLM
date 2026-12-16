@@ -25,10 +25,20 @@ client ──► RouterLLM (:1765)
   child (Ensure is idempotent; a base_url already pointing at a supervised
   relay is returned unchanged — never double-wrapped).
 - The relay script (`bun-relay.ts`, embedded via `go:embed`, materialized in
-  `os.TempDir()/routerllm-relay/`) forwards path, query, headers and the
-  request body; only the transport and origin change. The body is buffered
-  before `fetch` because Bun 1.3.14 through an egress proxy resets a streamed
-  body (`ECONNRESET` after 15s) while a buffered one forwards normally.
+  `os.TempDir()/routerllm-relay/`) forwards by writing the HTTP/1.1 request
+  raw over a `Bun.connect` TLS socket, in the real CLI's wire order:
+  application headers in SDK order (`Authorization`, `Content-Type`,
+  `User-Agent`, `b3`, `traceparent`, `x-opencode-*`, `x-session-*`), then the
+  automatic headers the stack appends (`Connection`, `Accept: */*`, `Host`,
+  `Accept-Encoding: gzip, deflate, br, zstd`, `Content-Length`). This matters:
+  Bun's `fetch` serializer reorders headers (and the Go client's arrive
+  alphabetical via the relay), and from scored (datacenter) addresses the
+  gateway refuses that wire shape with a soft 429 while the CLI order passes
+  — verified live 2026-12-16 from the server (standalone fetch failed every
+  header/body morph; raw CLI-order writes passed direct and via WARP). The
+  request body is buffered before writing because Bun through an egress
+  proxy resets a streamed body (`ECONNRESET` after 15s) while a buffered
+  one forwards normally. Responses are dechunked and streamed back.
 - The manager supervises the child: exit → respawn with backoff (1s→30s).
   `Manager.Stop` (wired via `defer` in `main`) kills it on shutdown.
 

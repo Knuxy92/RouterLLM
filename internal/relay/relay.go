@@ -392,6 +392,12 @@ func (m *Manager) startProc(p *proc) error {
 	cmd.WaitDelay = 3 * time.Second
 	cmd.Env = childEnv(p.egress)
 
+	// supervise() waits on p.cmd; without this assignment it read nil and
+	// exited immediately, so a dead child was never reaped or respawned.
+	p.mu.Lock()
+	p.cmd = cmd
+	p.mu.Unlock()
+
 	// Pdeathsig (Linux) must be installed while pinned to one OS thread, or
 	// the Go runtime can migrate the goroutine and kill the child early.
 	startErr := make(chan error, 1)

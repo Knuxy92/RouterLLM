@@ -1,11 +1,15 @@
 package relay
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -146,7 +150,21 @@ func TestEnsureRecoversAfterChildKill(t *testing.T) {
 	}
 
 	// Kill the child out from under the supervisor; the supervise loop must
-	// respawn it and /health must come back on the same base URL.
+	// reap it, respawn it, and /health must come back on the same base URL.
+	var child *exec.Cmd
+	m.mu.Lock()
+	for _, proc := range m.procs {
+		proc.mu.Lock()
+		child = proc.cmd
+		proc.mu.Unlock()
+	}
+	m.mu.Unlock()
+	if child == nil || child.Process == nil {
+		t.Fatal("no relay child process to kill")
+	}
+	if err := child.Process.Kill(); err != nil {
+		t.Fatalf("kill relay child: %v", err)
+	}
 	deadline := time.Now().Add(35 * time.Second)
 	for {
 		resp, err := http.Get(base + "/health")
@@ -160,6 +178,158 @@ func TestEnsureRecoversAfterChildKill(t *testing.T) {
 			t.Fatalf("relay did not recover after child kill (base %s)", base)
 		}
 		time.Sleep(300 * time.Millisecond)
+	}
+}
+
+// TestRelayForwardsRawHeaderOrder captures the exact bytes the relay sends
+// upstream and pins the CLI wire shape: application headers in SDK order,
+// automatic headers (Connection, Accept, Host, Accept-Encoding,
+// Content-Length) appended after them, and RouterLLM-internal headers
+// (x-opencode-request) plus the Go transport's Accept/Accept-Encoding
+// dropped. The gateway scores this ordering from scored addresses; Bun's
+// fetch serializer reorders it, which is why the relay writes raw HTTP.
+func TestRelayForwardsRawHeaderOrder(t *testing.T) {
+	if !bunAvailable(t) {
+		return
+	}
+	t.Setenv(envPort, "0")
+	for _, key := range []string{"HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"} {
+		t.Setenv(key, "")
+	}
+
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream: %v", err)
+	}
+	defer upstream.Close()
+
+	type capture struct {
+		head string
+		body string
+		err  error
+	}
+	captured := make(chan capture, 1)
+	go func() {
+		conn, err := upstream.Accept()
+		if err != nil {
+			captured <- capture{err: err}
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		var buf bytes.Buffer
+		tmp := make([]byte, 4096)
+		for !bytes.Contains(buf.Bytes(), []byte("\r\n\r\n")) {
+			n, rerr := conn.Read(tmp)
+			if rerr != nil {
+				captured <- capture{err: rerr}
+				return
+			}
+			buf.Write(tmp[:n])
+		}
+		headEnd := bytes.Index(buf.Bytes(), []byte("\r\n\r\n")) + 4
+		head := buf.Bytes()[:headEnd]
+		contentLength := 0
+		for _, line := range strings.Split(string(head), "\r\n") {
+			if strings.HasPrefix(strings.ToLower(line), "content-length:") {
+				contentLength, _ = strconv.Atoi(strings.TrimSpace(line[len("content-length:"):]))
+			}
+		}
+		body := append([]byte(nil), buf.Bytes()[headEnd:]...)
+		for len(body) < contentLength {
+			n, rerr := conn.Read(tmp)
+			if rerr != nil {
+				captured <- capture{err: rerr}
+				return
+			}
+			body = append(body, tmp[:n]...)
+		}
+		payload := "data: [DONE]\n\n"
+		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n", len(payload), payload)
+		captured <- capture{head: string(head), body: string(body[:contentLength])}
+	}()
+
+	m := New(log.New(io.Discard, "", 0), io.Discard)
+	t.Cleanup(m.Stop)
+	base, err := m.Ensure(context.Background(), "http://"+upstream.Addr().String())
+	if err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, base+"/v1/chat/completions?x=1", strings.NewReader(`{"x":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Deliberately set in scrambled order with RouterLLM-internal headers;
+	// the relay must re-emit them in CLI wire order.
+	req.Header.Set("X-Opencode-Request", "msg_internal")
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Accept-Encoding", "gzip")
+	req.Header.Set("X-Opencode-Session", "ses_test")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer public")
+	req.Header.Set("User-Agent", "opencode/latest/2.3.2/cli")
+	req.Header.Set("B3", "abc")
+	req.Header.Set("Traceparent", "00-abc-def-01")
+	req.Header.Set("X-Opencode-Client", "cli")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("relay request: %v", err)
+	}
+	respBody, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("relay status = %d, want 200 (body %q)", resp.StatusCode, respBody)
+	}
+	if !strings.Contains(string(respBody), "[DONE]") {
+		t.Fatalf("relay response body = %q, want the upstream payload dechunked", respBody)
+	}
+
+	var got capture
+	select {
+	case got = <-captured:
+	case <-time.After(10 * time.Second):
+		t.Fatal("upstream capture timed out")
+	}
+	if got.err != nil {
+		t.Fatalf("upstream capture: %v", got.err)
+	}
+	if got.body != `{"x":1}` {
+		t.Fatalf("upstream body = %q, want the forwarded request body", got.body)
+	}
+
+	lines := strings.Split(strings.TrimSuffix(got.head, "\r\n\r\n"), "\r\n")
+	wantFirst := []string{
+		"POST /v1/chat/completions?x=1 HTTP/1.1",
+		"Authorization: Bearer public",
+		"Content-Type: application/json",
+		"User-Agent: opencode/latest/2.3.2/cli",
+		"b3: abc",
+		"traceparent: 00-abc-def-01",
+		"x-opencode-client: cli",
+		"x-opencode-session: ses_test",
+		"Connection: keep-alive",
+		"Accept: */*",
+	}
+	if len(lines) < len(wantFirst)+3 {
+		t.Fatalf("upstream head lines = %q, want at least the CLI-order prefix", got.head)
+	}
+	for i, want := range wantFirst {
+		if lines[i] != want {
+			t.Fatalf("head line %d = %q, want %q\nfull head:\n%s", i, lines[i], want, got.head)
+		}
+	}
+	rest := strings.Join(lines[len(wantFirst):], "\n")
+	for _, want := range []string{"Host: " + upstream.Addr().String(), "Accept-Encoding: gzip, deflate, br, zstd", "Content-Length: 7"} {
+		if !strings.Contains(rest, want) {
+			t.Fatalf("automatic headers missing %q in:\n%s", want, got.head)
+		}
+	}
+	for _, banned := range []string{"x-opencode-request", "text/event-stream", "Accept-Encoding: gzip\r\n"} {
+		if strings.Contains(strings.ToLower(got.head), strings.ToLower(banned)) {
+			t.Fatalf("upstream head must not contain %q:\n%s", banned, got.head)
+		}
 	}
 }
 
