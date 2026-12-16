@@ -261,11 +261,19 @@ async function forward(req, bodyBuf) {
   if (payload) init.body = payload;
   if (fetchProxy) init.proxy = fetchProxy;
   let res;
-  try {
-    res = await fetch(target, init);
-  } catch (e) {
-    console.log("relay fetch failed: " + req.method + " " + target + " payload=" + (payload ? payload.length : 0) + " gz=" + gzipped + " err=" + (e && e.stack ? String(e.stack).split("\n")[0] : String(e)));
-    return new Response("Bad Gateway", { status: 502 });
+  for (let attempt = 1; ; attempt++) {
+    try {
+      res = await fetch(target, init);
+      break;
+    } catch (e) {
+      const msg = e && e.stack ? String(e.stack).split("\n")[0] : String(e);
+      console.log("relay fetch failed: " + req.method + " " + target + " payload=" + (payload ? payload.length : 0) + " gz=" + gzipped + " attempt=" + attempt + " err=" + msg);
+      const retryable = /ECONNRESET|ECONNREFUSED|ERR_PROXY_TUNNEL|network|socket/i.test(msg);
+      if (attempt >= 3 || !retryable || (req.signal && req.signal.aborted)) {
+        return new Response("Bad Gateway", { status: 502 });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 300 * attempt * attempt));
+    }
   }
   const respHeaders = {};
   res.headers.forEach((v, k) => {
