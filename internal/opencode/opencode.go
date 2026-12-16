@@ -79,6 +79,7 @@ type ClientIdentity struct {
 	UserAgent string
 	Client    string
 	Project   string
+	Accept    string
 }
 
 func SetHeaders(header http.Header, sessionID, requestID, orgID string) {
@@ -91,7 +92,11 @@ func SetHeadersIdentity(header http.Header, sessionID, requestID, orgID string, 
 		ua = UserAgent
 	}
 	header.Set("User-Agent", ua)
-	header.Set("Accept", "text/event-stream")
+	accept := identity.Accept
+	if accept == "" {
+		accept = "text/event-stream"
+	}
+	header.Set("Accept", accept)
 	header.Set("x-opencode-session", sessionID)
 	// Alternate spellings of the session header seen on the wire; the
 	// gateway keys off whichever it knows and ignores the rest.

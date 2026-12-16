@@ -244,6 +244,7 @@ func clientOpenCodeIdentity(r *http.Request) (string, opencode.ClientIdentity) {
 		UserAgent: strings.TrimSpace(r.UserAgent()),
 		Client:    strings.TrimSpace(r.Header.Get("X-Opencode-Client")),
 		Project:   strings.TrimSpace(r.Header.Get("X-Opencode-Project")),
+		Accept:    strings.TrimSpace(r.Header.Get("Accept")),
 	}
 
 	return sessionID, identity

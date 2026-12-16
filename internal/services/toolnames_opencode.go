@@ -150,7 +150,10 @@ func walkReserved(v any, reservedLower map[string]bool, forward, reverse map[str
 }
 
 // injectMissingTools appends required tools (chat shape) the client did not
-// send and defaults tool_choice to auto.
+// send. It only defaults tool_choice to auto when it actually injected a
+// tool: a genuine OpenCode client that already carries the required tools
+// sends no tool_choice at all, and adding one changes the request shape
+// the gateway scores.
 func injectMissingTools(body map[string]any, required []map[string]any) {
 	if len(required) == 0 {
 		return
@@ -164,17 +167,21 @@ func injectMissingTools(body map[string]any, required []map[string]any) {
 		}
 	}
 
+	injected := false
 	for _, tool := range required {
 		name, _ := toolComparableName(tool)
 		if name == "" || existing[name] {
 			continue
 		}
 		tools = append(tools, tool)
+		injected = true
 	}
 	body["tools"] = tools
 
-	if _, ok := body["tool_choice"]; !ok {
-		body["tool_choice"] = "auto"
+	if injected {
+		if _, ok := body["tool_choice"]; !ok {
+			body["tool_choice"] = "auto"
+		}
 	}
 }
 

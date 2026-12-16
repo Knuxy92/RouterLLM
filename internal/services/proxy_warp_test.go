@@ -212,6 +212,9 @@ func TestRenameReservedKeepsMatchingExecute(t *testing.T) {
 	if tools, _ := body["tools"].([]any); len(tools) != 1 {
 		t.Fatalf("tools after injection = %d, want exactly the client's one execute", len(tools))
 	}
+	if _, ok := body["tool_choice"]; ok {
+		t.Fatalf("tool_choice = %v after no-op injection, want absent like a genuine client", body["tool_choice"])
+	}
 
 	// A client execute with a different signature is still renamed away and
 	// the required definition injected beside it.
