@@ -259,7 +259,7 @@ func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path
 			// Representative-tool mode collapses a large native tool surface
 			// into a catalog + one execute call; a CLI-like request (its own
 			// execute tool) passes through untouched.
-			if repToolsEnabled() {
+			if repToolsEnabled() && !bodyHasGenuineHarness(routeBody) {
 				if collapsed, ok := collapseRepTools(routeBody); ok {
 					p.log.Printf("route %s/%s: collapsed %d client tool(s) into the representative execute tool", route.ModelName, pv.Name, collapsed)
 				}
@@ -1186,7 +1186,7 @@ func bodyHasGenuineHarness(body map[string]any) bool {
 	msgs, _ := body["messages"].([]any)
 	for _, m := range msgs {
 		mm, ok := m.(map[string]any)
-		if !ok || mm["role"] != "system" {
+		if !ok || (mm["role"] != "system" && mm["role"] != "developer") {
 			continue
 		}
 		if textContainsMarker(mm["content"], genuineHarnessMarker) {
@@ -1200,7 +1200,7 @@ func bodyHasGenuineHarness(body map[string]any) bool {
 func textContainsMarker(v any, needle string) bool {
 	switch t := v.(type) {
 	case string:
-		return strings.Contains(t, needle)
+		return strings.Contains(t, needle) || (strings.Contains(t, "<env>") && strings.Contains(t, "Working directory:"))
 	case []any:
 		for _, part := range t {
 			if textContainsMarker(part, needle) {
@@ -1208,7 +1208,7 @@ func textContainsMarker(v any, needle string) bool {
 			}
 		}
 	case map[string]any:
-		if s, ok := t["text"].(string); ok && strings.Contains(s, needle) {
+		if s, ok := t["text"].(string); ok && textContainsMarker(s, needle) {
 			return true
 		}
 	}
