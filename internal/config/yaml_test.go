@@ -1645,8 +1645,8 @@ func TestLoadYAMLWarpDefaults(t *testing.T) {
 	if !w.RotateOnLimit {
 		t.Error("rotate_on_limit = false, want true by default")
 	}
-	if w.RotateMax != 5 {
-		t.Errorf("rotate_max = %d, want 5", w.RotateMax)
+	if w.RotateMax != 10 {
+		t.Errorf("rotate_max = %d, want 10", w.RotateMax)
 	}
 	if w.RotateWindow != 30*time.Minute {
 		t.Errorf("rotate_window = %s, want 30m", w.RotateWindow)

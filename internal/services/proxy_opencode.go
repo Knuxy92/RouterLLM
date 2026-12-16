@@ -230,6 +230,13 @@ func clampOpenCodeMaxTokens(body map[string]any, keys ...string) {
 // the default only governs header-less (e.g. synthetic) responses.
 const openCodeFreeLimitDefaultWait = time.Minute
 
+// openCodeMaxWarpRotations bounds per-send IP retries on a free-limit 429:
+// each rotation lands on a fresh egress bucket and retries the same
+// credential immediately, up to this many times, before the pool/wait
+// handling takes over. The warp manager's RotateMax per-window cap still
+// bounds the global rotation rate across sends.
+const openCodeMaxWarpRotations = 10
+
 // openCodeRetryWait reads the gateway's Retry-After (delta-seconds or
 // HTTP-date) verbatim — deliberately unclamped, unlike the Kilo policy: the
 // free-tier window is on the order of an hour, and sleeping less than the

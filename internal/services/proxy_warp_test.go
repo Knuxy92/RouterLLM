@@ -38,7 +38,7 @@ func TestOpencode429RotatesWarpAndRetries(t *testing.T) {
 	attempts := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		attempts++
-		if attempts == 1 {
+		if attempts <= 2 {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, opencodeLimitBody())
 			return
@@ -64,11 +64,11 @@ func TestOpencode429RotatesWarpAndRetries(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200 after the rotated retry", resp.StatusCode)
 	}
-	if attempts != 2 {
-		t.Fatalf("upstream attempts = %d, want 2 (429 then retry)", attempts)
+	if attempts != 3 {
+		t.Fatalf("upstream attempts = %d, want 3 (429, rotate+retry, 429, rotate+retry)", attempts)
 	}
-	if rotator.rotated != 1 {
-		t.Fatalf("rotations = %d, want 1", rotator.rotated)
+	if rotator.rotated != 2 {
+		t.Fatalf("rotations = %d, want 2 (a fresh bucket can itself be spent)", rotator.rotated)
 	}
 }
 

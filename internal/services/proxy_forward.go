@@ -661,10 +661,11 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 	pv.RecordRequest()
 	var lastStatus int
 	var lastErrBody []byte
-	// One rotation per user send: a fresh bucket that is already spent means
-	// the day's quota is genuinely gone, and rotating again would only burn
-	// the rate-limit budget.
-	warpRotated := false
+	// IP-retry budget for this send, enforced in the opencode 429 branch:
+	// fresh WARP buckets can themselves be spent, so a single rotation does
+	// not prove the quota is gone. The warp manager's per-window cap still
+	// bounds the global rotation rate across sends.
+	warpRotations := 0
 
 	// One user send keeps one OpenCode session across every key attempt and
 	// retry — the native CLI never rotates the session mid-conversation.
@@ -913,12 +914,23 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 				r2.Body.Close()
 				// A spent free-tier bucket is per egress network, not per
 				// account: reconnecting WARP moves the whole leg onto a fresh
-				// bucket, so the same key can retry immediately. The
-				// rotation is not a transient retry — the retry counter stays
-				// where it was so the normal backoff budget is untouched.
-				if !warpRotated && p.rotateWarp(r.Context()) {
-					warpRotated = true
-					p.log.Printf("opencode 429 via %s — rotated warp egress, retrying", pv.Name)
+				// bucket, so the same key can retry immediately. A fresh
+				// bucket can itself already be spent (WARP egress /64s are
+				// shared), so rotate and retry again after each refused
+				// attempt until the per-send cap (openCodeMaxWarpRotations)
+				// or the manager's per-window cap stops it; only then fall
+				// through to the pool/wait handling below. The rotation is
+				// not a transient retry — the retry counter stays where it
+				// was so the normal backoff budget is untouched. A bolt
+				// anonymous attempt with a live pool keeps a single
+				// rotation before falling through to that pool.
+				rotationLimit := openCodeMaxWarpRotations
+				if key == opencodeAnonKey && pv.Keys.AliveCount() > 0 {
+					rotationLimit = 1
+				}
+				if warpRotations < rotationLimit && p.rotateWarp(r.Context()) {
+					warpRotations++
+					p.log.Printf("opencode 429 via %s — rotated warp egress (%d/%d), retrying", pv.Name, warpRotations, rotationLimit)
 					retry--
 					continue
 				}
