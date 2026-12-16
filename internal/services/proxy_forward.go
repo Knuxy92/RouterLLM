@@ -665,7 +665,11 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 
 	// One user send keeps one OpenCode session across every key attempt and
 	// retry — the native CLI never rotates the session mid-conversation.
-	opencodeSessionID := opencode.NewSessionID()
+	clientSessionID, clientIdentity := clientOpenCodeIdentity(r)
+	opencodeSessionID := clientSessionID
+	if opencodeSessionID == "" {
+		opencodeSessionID = opencode.NewSessionID()
+	}
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		var key string
@@ -743,7 +747,7 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 				if key == opencodeAnonKey {
 					// Anonymous attempt: the CLI's placeholder credential,
 					// identity headers only — no Console exchange happens.
-					opencode.SetHeaders(req.Header, opencodeSessionID, opencode.NewRequestID(), "")
+					opencode.SetHeadersIdentity(req.Header, opencodeSessionID, opencode.NewRequestID(), "", clientIdentity)
 					req.Header.Set("Authorization", "Bearer "+opencodeAnonKey)
 				} else {
 					// The key pool carries account refresh tokens, never the api_key
@@ -758,7 +762,7 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 						pv.Keys.MarkDead(key)
 						break
 					}
-					opencode.SetHeaders(req.Header, opencodeSessionID, opencode.NewRequestID(), orgID)
+					opencode.SetHeadersIdentity(req.Header, opencodeSessionID, opencode.NewRequestID(), orgID, clientIdentity)
 					req.Header.Set("Authorization", "Bearer "+token)
 				}
 			} else if pv.Style == "kilo" {
@@ -925,7 +929,7 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 					if key == opencodeAnonKey && pv.Keys.AliveCount() > 0 {
 						maxRotations = 1
 					}
-					outcome, rotations := p.huntOpenEgress(r.Context(), pv, key, call, opencodeSessionID, rotator.Status().Bucket, maxRotations)
+					outcome, rotations := p.huntOpenEgress(r.Context(), pv, key, call, opencodeSessionID, clientIdentity, rotator.Status().Bucket, maxRotations)
 					if outcome == huntCancelled {
 						lastStatus = r2.StatusCode
 						lastErrBody = eb
@@ -1168,6 +1172,50 @@ func (p *Proxy) sleepFor(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// genuineHarnessMarker is the opening line of the OpenCode CLI's own
+// system prompt. A client already carrying it (a real CLI/Rune request
+// routed through the router) keeps its system exactly as sent: prepending
+// our captured prompts changes the request shape the gateway scores and
+// measurably costs quota on buckets a genuine request passes.
+const genuineHarnessMarker = "You are an AI agent running in OpenCode"
+
+func bodyHasGenuineHarness(body map[string]any) bool {
+	if s, ok := body["instructions"].(string); ok && strings.Contains(s, genuineHarnessMarker) {
+		return true
+	}
+	msgs, _ := body["messages"].([]any)
+	for _, m := range msgs {
+		mm, ok := m.(map[string]any)
+		if !ok || mm["role"] != "system" {
+			continue
+		}
+		if textContainsMarker(mm["content"], genuineHarnessMarker) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func textContainsMarker(v any, needle string) bool {
+	switch t := v.(type) {
+	case string:
+		return strings.Contains(t, needle)
+	case []any:
+		for _, part := range t {
+			if textContainsMarker(part, needle) {
+				return true
+			}
+		}
+	case map[string]any:
+		if s, ok := t["text"].(string); ok && strings.Contains(s, needle) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // injectSystemPrompt puts the configured prompt in front of whatever the client
 // sent, in the field the inbound dialect uses for it. It is prepended on every
 // request: a client that already carries its own system prompt keeps it, below
@@ -1175,6 +1223,9 @@ func (p *Proxy) sleepFor(ctx context.Context, d time.Duration) bool {
 func (p *Proxy) injectSystemPrompt(body map[string]any) {
 	prompt := *p.systemPrompt.Load()
 	if prompt == "" {
+		return
+	}
+	if bodyHasGenuineHarness(body) {
 		return
 	}
 
@@ -1217,6 +1268,9 @@ func (p *Proxy) injectIntoInstructions(body map[string]any, prompt string) {
 func (p *Proxy) injectOpenCodeSystemPrompt(body map[string]any) {
 	stored := p.opencodeSystemPrompt.Load()
 	if stored == nil || *stored == "" {
+		return
+	}
+	if bodyHasGenuineHarness(body) {
 		return
 	}
 	prompt := *stored

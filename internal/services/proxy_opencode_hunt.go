@@ -47,7 +47,7 @@ const (
 // hunts without a count cap until the bucket is fresh or the context ends;
 // a finite cap is only used to preserve bolt's immediate pool fallback.
 // spentBucket is the bucket the caller's 429 just landed on, if known.
-func (p *Proxy) huntOpenEgress(ctx context.Context, pv *provider.Provider, key string, call upstreamCall, sessionID, spentBucket string, maxRotations int) (huntOutcome, int) {
+func (p *Proxy) huntOpenEgress(ctx context.Context, pv *provider.Provider, key string, call upstreamCall, sessionID string, identity opencode.ClientIdentity, spentBucket string, maxRotations int) (huntOutcome, int) {
 	rotator := p.warpRotatorInstance()
 	if rotator == nil {
 		return huntExhausted, 0
@@ -67,7 +67,7 @@ func (p *Proxy) huntOpenEgress(ctx context.Context, pv *provider.Provider, key s
 			return huntCancelled, rotations
 		}
 		if !knownSpent {
-			switch p.probeEgress(ctx, pv, key, call, sessionID) {
+			switch p.probeEgress(ctx, pv, key, call, sessionID, identity) {
 			case probeFresh:
 				return huntFresh, rotations
 			case probeUnknown:
@@ -127,7 +127,7 @@ func (p *Proxy) huntOpenEgress(ctx context.Context, pv *provider.Provider, key s
 // translated request shrunk to a single tiny user turn, so provider shape
 // gates (required tools, system prompt, token floors) see the same request
 // family as the real prompt instead of a bare probe the gateway soft-rejects.
-func (p *Proxy) probeEgress(ctx context.Context, pv *provider.Provider, key string, call upstreamCall, sessionID string) probeVerdict {
+func (p *Proxy) probeEgress(ctx context.Context, pv *provider.Provider, key string, call upstreamCall, sessionID string, identity opencode.ClientIdentity) probeVerdict {
 	body := shrinkProbeBody(call.body)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, pv.BaseURL+call.path+pv.Query, bytes.NewReader(body))
 	if err != nil {
@@ -138,7 +138,7 @@ func (p *Proxy) probeEgress(ctx context.Context, pv *provider.Provider, key stri
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if key == opencodeAnonKey {
-		opencode.SetHeaders(req.Header, sessionID, opencode.NewRequestID(), "")
+		opencode.SetHeadersIdentity(req.Header, sessionID, opencode.NewRequestID(), "", identity)
 		req.Header.Set("Authorization", "Bearer "+opencodeAnonKey)
 	} else {
 		server, orgID := p.opencodeServerOrg(key)
@@ -147,7 +147,7 @@ func (p *Proxy) probeEgress(ctx context.Context, pv *provider.Provider, key stri
 			p.log.Printf("opencode egress probe token via %s: %v", pv.Name, err)
 			return probeUnknown
 		}
-		opencode.SetHeaders(req.Header, sessionID, opencode.NewRequestID(), orgID)
+		opencode.SetHeadersIdentity(req.Header, sessionID, opencode.NewRequestID(), orgID, identity)
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 

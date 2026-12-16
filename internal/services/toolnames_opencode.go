@@ -1,6 +1,10 @@
 package services
 
-import "strings"
+import (
+	"strings"
+
+	"routerllm/internal/opencode"
+)
 
 // renameReservedToolNames renames client tools whose names collide with the
 // reserved set (chat shape: declarations, history tool_calls, tool_choice) and
@@ -17,6 +21,13 @@ func renameReservedToolNames(body map[string]any, reserved map[string]bool) map[
 		if !ok || !reservedLower[strings.ToLower(name)] {
 			continue
 		}
+		if toolMatchesRequiredExecute(entry) {
+			// The client already speaks Code Mode with the gateway's own
+			// execute definition: keep its name, so required-tool injection
+			// sees it present instead of renaming it away and adding a
+			// second, duplicate execute beside it.
+			continue
+		}
 		assignSanitizedToolName(name, forward, reverse, used)
 	}
 	if len(forward) == 0 {
@@ -28,6 +39,55 @@ func renameReservedToolNames(body map[string]any, reserved map[string]bool) map[
 	rewriteToolChoice(body, forward, reverse, used)
 
 	return reverse
+}
+
+// toolMatchesRequiredExecute reports whether a client tool entry is the
+// gateway's own Code Mode execute definition (same name and parameter
+// signature), as sent by a genuine OpenCode client.
+func toolMatchesRequiredExecute(entry any) bool {
+	required := opencode.RequiredTools()
+	if len(required) == 0 || !toolParamsMatch(entry, required[0]) {
+		return false
+	}
+	name, ok := toolComparableName(entry)
+
+	return ok && strings.EqualFold(name, "execute")
+}
+
+func toolParamsMatch(a, b any) bool {
+	pa := toolParamKeys(a)
+	pb := toolParamKeys(b)
+	if len(pa) == 0 || len(pa) != len(pb) {
+		return false
+	}
+	for k := range pb {
+		if !pa[k] {
+			return false
+		}
+	}
+
+	return true
+}
+
+func toolParamKeys(entry any) map[string]bool {
+	keys := map[string]bool{}
+	m, ok := entry.(map[string]any)
+	if !ok {
+		return keys
+	}
+	params, ok := m["parameters"].(map[string]any)
+	if !ok {
+		if fn, ok := m["function"].(map[string]any); ok {
+			params, _ = fn["parameters"].(map[string]any)
+		}
+	}
+	if props, ok := params["properties"].(map[string]any); ok {
+		for k := range props {
+			keys[k] = true
+		}
+	}
+
+	return keys
 }
 
 // renameReservedResponsesNames is the Responses-shape variant: it walks the

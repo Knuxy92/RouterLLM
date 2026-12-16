@@ -225,6 +225,30 @@ func clampOpenCodeMaxTokens(body map[string]any, keys ...string) {
 	}
 }
 
+// clientOpenCodeIdentity extracts the genuine client's session and
+// identity headers from the inbound request. A real OpenCode client sends
+// a stable ses_ session id, its 40-hex project id, its own User-Agent and
+// x-opencode-client ("desktop" for the Rune app, "cli" for the CLI);
+// forwarding those verbatim keeps the upstream request indistinguishable
+// from a direct CLI call. Anything missing or malformed falls back to a
+// freshly generated session and the synthesized defaults in SetHeaders.
+func clientOpenCodeIdentity(r *http.Request) (string, opencode.ClientIdentity) {
+	sessionID := ""
+	for _, key := range []string{"X-Opencode-Session-Id", "X-Opencode-Session", "X-Session-Id"} {
+		if v := strings.TrimSpace(r.Header.Get(key)); strings.HasPrefix(v, "ses_") {
+			sessionID = v
+			break
+		}
+	}
+	identity := opencode.ClientIdentity{
+		UserAgent: strings.TrimSpace(r.UserAgent()),
+		Client:    strings.TrimSpace(r.Header.Get("X-Opencode-Client")),
+		Project:   strings.TrimSpace(r.Header.Get("X-Opencode-Project")),
+	}
+
+	return sessionID, identity
+}
+
 // openCodeFreeLimitDefaultWait paces free-limit retries when the gateway
 // sends no usable Retry-After. Real 429s observed live carry ~3600-4300s;
 // the default only governs header-less (e.g. synthetic) responses.

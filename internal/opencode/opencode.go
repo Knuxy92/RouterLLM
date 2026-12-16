@@ -70,8 +70,27 @@ func newTraceIDs() (string, string, string) {
 	return hex.EncodeToString(buf), hex.EncodeToString(span), hex.EncodeToString(parent)
 }
 
+// Identity carries client-supplied request identity (User-Agent,
+// x-opencode-client, x-opencode-project) captured from a genuine OpenCode
+// client. Empty fields fall back to the synthesized CLI defaults, so
+// requests from a real client keep the exact identity it sent instead of
+// the placeholder values the gateway meters more harshly.
+type ClientIdentity struct {
+	UserAgent string
+	Client    string
+	Project   string
+}
+
 func SetHeaders(header http.Header, sessionID, requestID, orgID string) {
-	header.Set("User-Agent", UserAgent)
+	SetHeadersIdentity(header, sessionID, requestID, orgID, ClientIdentity{})
+}
+
+func SetHeadersIdentity(header http.Header, sessionID, requestID, orgID string, identity ClientIdentity) {
+	ua := identity.UserAgent
+	if ua == "" {
+		ua = UserAgent
+	}
+	header.Set("User-Agent", ua)
 	header.Set("Accept", "text/event-stream")
 	header.Set("x-opencode-session", sessionID)
 	// Alternate spellings of the session header seen on the wire; the
@@ -80,8 +99,16 @@ func SetHeaders(header http.Header, sessionID, requestID, orgID string) {
 	header.Set("x-opencode-session-id", sessionID)
 	header.Set("x-session-affinity", sessionID)
 	header.Set("x-opencode-request", requestID)
-	header.Set("x-opencode-project", "global")
-	header.Set("x-opencode-client", "cli")
+	project := identity.Project
+	if project == "" {
+		project = "global"
+	}
+	header.Set("x-opencode-project", project)
+	client := identity.Client
+	if client == "" {
+		client = "cli"
+	}
+	header.Set("x-opencode-client", client)
 	// The CLI rides a fresh W3C trace per request: a four-segment b3 with a
 	// parent span and a root traceparent (mirrors the captured wire format).
 	traceID, spanID, parentID := newTraceIDs()

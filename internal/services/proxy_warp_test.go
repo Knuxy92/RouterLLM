@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"routerllm/internal/opencode"
 	"routerllm/internal/warp"
 )
 
@@ -166,5 +167,84 @@ func TestShrinkProbeBodyKeepsShapeAndFloorsTokens(t *testing.T) {
 	}
 	if doc["stream"] != false {
 		t.Fatalf("probe stream = %v, want false", doc["stream"])
+	}
+}
+
+func TestClientOpenCodeIdentityPreservesGenuineClient(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(""))
+	req.Header.Set("User-Agent", "opencode/dev/0.0.0-dev-1441/desktop")
+	req.Header.Set("X-Opencode-Client", "desktop")
+	req.Header.Set("X-Opencode-Project", "9cb33c08a1f53d81899c5c7333ad5e7d60d8b919")
+	req.Header.Set("X-Opencode-Session-Id", "ses_d820edd22ffdv1ii2r1NQymyfz")
+
+	sessionID, identity := clientOpenCodeIdentity(req)
+	if sessionID != "ses_d820edd22ffdv1ii2r1NQymyfz" {
+		t.Fatalf("sessionID = %q, want the client's stable session forwarded", sessionID)
+	}
+	if identity.Project != "9cb33c08a1f53d81899c5c7333ad5e7d60d8b919" || identity.Client != "desktop" || !strings.Contains(identity.UserAgent, "desktop") {
+		t.Fatalf("identity = %+v, want genuine client identity preserved", identity)
+	}
+
+	headers := http.Header{}
+	opencode.SetHeadersIdentity(headers, sessionID, "msg_x", "", identity)
+	if headers.Get("X-Opencode-Project") != identity.Project || headers.Get("User-Agent") != identity.UserAgent || headers.Get("X-Opencode-Session") != sessionID {
+		t.Fatalf("forwarded headers = %v, want client identity preserved", headers)
+	}
+
+	// A non-ses_ session value is not a gateway-valid session shape and must
+	// not be forwarded as one.
+	req.Header.Set("X-Opencode-Session-Id", "not-a-session")
+	if got, _ := clientOpenCodeIdentity(req); got != "" {
+		t.Fatalf("sessionID for non-ses_ value = %q, want empty (generate one)", got)
+	}
+}
+
+func TestRenameReservedKeepsMatchingExecute(t *testing.T) {
+	required := opencode.RequiredTools()
+	if len(required) != 1 {
+		t.Fatalf("required tools = %d, want 1", len(required))
+	}
+	body := map[string]any{"tools": []any{required[0]}}
+	if reverse := renameReservedToolNames(body, map[string]bool{"execute": true}); reverse != nil {
+		t.Fatalf("matching execute was renamed (reverse=%v)", reverse)
+	}
+	injectMissingTools(body, opencode.RequiredTools())
+	if tools, _ := body["tools"].([]any); len(tools) != 1 {
+		t.Fatalf("tools after injection = %d, want exactly the client's one execute", len(tools))
+	}
+
+	// A client execute with a different signature is still renamed away and
+	// the required definition injected beside it.
+	other := map[string]any{"type": "function", "function": map[string]any{
+		"name": "execute", "description": "other",
+		"parameters": map[string]any{"type": "object", "properties": map[string]any{"command": map[string]any{"type": "string"}}},
+	}}
+	body2 := map[string]any{"tools": []any{other}}
+	if reverse := renameReservedToolNames(body2, map[string]bool{"execute": true}); reverse == nil {
+		t.Fatal("differing execute was not renamed")
+	}
+}
+
+func TestInjectOpenCodeSkipsGenuineHarness(t *testing.T) {
+	p := &Proxy{}
+	captured := "captured harness prompt"
+	p.opencodeSystemPrompt.Store(&captured)
+
+	genuine := map[string]any{"messages": []any{
+		map[string]any{"role": "system", "content": "You are an AI agent running in OpenCode, a coding agent harness. (full genuine system)"},
+		map[string]any{"role": "user", "content": "hi"},
+	}}
+	p.injectOpenCodeSystemPrompt(genuine)
+	if msgs, _ := genuine["messages"].([]any); len(msgs) != 2 {
+		t.Fatalf("genuine body messages = %d, want unchanged 2 (no duplicate harness injected)", len(msgs))
+	}
+
+	plain := map[string]any{"messages": []any{
+		map[string]any{"role": "system", "content": "custom"},
+		map[string]any{"role": "user", "content": "hi"},
+	}}
+	p.injectOpenCodeSystemPrompt(plain)
+	if msgs, _ := plain["messages"].([]any); len(msgs) != 3 {
+		t.Fatalf("plain body messages = %d, want 3 (harness still injected)", len(msgs))
 	}
 }
