@@ -31,6 +31,42 @@ func RequiredTools() []map[string]any {
 	return []map[string]any{tool}
 }
 
+// cliToolsJSON holds the CLI's own tool definitions captured from a real
+// session, used to recognize genuine client tools that keep their names.
+//
+//go:embed cli_tools.json
+var cliToolsJSON []byte
+
+// CLIDefinitions returns the captured CLI tool definitions keyed by
+// lowercase tool name, fresh maps each call.
+func CLIDefinitions() map[string]map[string]any {
+	var tools []map[string]any
+	if err := json.Unmarshal(cliToolsJSON, &tools); err != nil {
+		panic("opencode: invalid captured CLI tool definitions: " + err.Error())
+	}
+	out := make(map[string]map[string]any, len(tools))
+	for _, t := range tools {
+		if fn, ok := t["function"].(map[string]any); ok {
+			if name, _ := fn["name"].(string); name != "" {
+				out[strings.ToLower(name)] = fn
+			}
+		}
+	}
+
+	return out
+}
+
+// RequiredToolNames returns the reserved CLI tool names (lowercase).
+func RequiredToolNames() []string {
+	defs := CLIDefinitions()
+	names := make([]string, 0, len(defs))
+	for name := range defs {
+		names = append(names, name)
+	}
+
+	return names
+}
+
 // NewSessionID returns the session header value. The gateway validates its
 // shape, so it comes from newIdentifier rather than random hex.
 func NewSessionID() string {

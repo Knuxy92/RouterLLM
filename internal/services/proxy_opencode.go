@@ -110,23 +110,36 @@ func (p *Proxy) pruneOpencodeManagers(reg *provider.Registry) {
 // The gateway rejects requests without its own tool set, so the required tools
 // are injected and client tools whose names collide with them are renamed
 // (restored on the way back).
-func (p *Proxy) translateOpenCodeRoute(route provider.Route, path string, routeBody map[string]any) ([]byte, string, error) {
+// openCodeReservedTools holds the CLI tool names the gateway reserves;
+// client tools using them (case-insensitively) are renamed per request
+// unless their definition matches the captured CLI definition.
+var openCodeReservedTools = func() map[string]bool {
+	reserved := make(map[string]bool)
+	for _, name := range opencode.RequiredToolNames() {
+		reserved[name] = true
+	}
+
+	return reserved
+}()
+
+func (p *Proxy) translateOpenCodeRoute(route provider.Route, path string, routeBody map[string]any) (map[string]string, []byte, string, error) {
 	p.ensureOpenCodeHarness(routeBody)
 	if path == "/v1/responses" {
-		// Native Responses passthrough: model swap plus the execute tool
-		// the gateway gate requires, in flat Responses shape.
+		reverse := renameReservedResponsesNames(routeBody, openCodeReservedTools)
 		ensureOpenCodeExecuteResponses(routeBody)
 		routeBody["stream"] = true
 		routeBody["model"] = route.ModelName
 		reqBody, err := json.Marshal(routeBody)
 
-		return reqBody, path, err
+		return reverse, reqBody, path, err
 	}
 
+	reverse := renameReservedToolNames(routeBody, openCodeReservedTools)
 	ensureOpenCodeExecute(routeBody)
 	routeBody["stream"] = true
+	reqBody, reqPath, err := adapter.TranslateResponsesRequest(routeBody, route.ModelName)
 
-	return adapter.TranslateResponsesRequest(routeBody, route.ModelName)
+	return reverse, reqBody, reqPath, err
 }
 
 // openCodeReservedTools holds the tool names the OpenCode gateway injects

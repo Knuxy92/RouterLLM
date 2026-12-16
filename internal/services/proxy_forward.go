@@ -233,6 +233,7 @@ func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path
 	if pv.Style == "opencode" {
 		switch route.Dialect() {
 		case "chat":
+			toolNameRestore = renameReservedToolNames(routeBody, openCodeReservedTools)
 			p.ensureOpenCodeHarness(routeBody)
 			ensureOpenCodeExecute(routeBody)
 			routeBody["stream"] = true
@@ -240,13 +241,14 @@ func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path
 			reqBody, err = json.Marshal(routeBody)
 			reqPath = "/v1/chat/completions"
 		case "messages":
+			toolNameRestore = renameReservedToolNames(routeBody, openCodeReservedTools)
 			p.ensureOpenCodeHarness(routeBody)
 			ensureOpenCodeExecute(routeBody)
 			reqBody, reqPath, err = adapter.TranslateRequestWithResolver(routeBody, route.ModelName, p.mediaResolver(pv))
 		default: // responses
-			reqBody, reqPath, err = p.translateOpenCodeRoute(route, path, routeBody)
+			toolNameRestore, reqBody, reqPath, err = p.translateOpenCodeRoute(route, path, routeBody)
 		}
-		return reqBody, reqPath, sessionID, nil, err
+		return reqBody, reqPath, sessionID, toolNameRestore, err
 	}
 
 	if dedupe := route.DedupeTools || p.dedupeTools.Load(); pv.Style != "opencode" && (dedupe || route.SanitizeToolNames) {

@@ -126,6 +126,7 @@ func opencodeTokenExchange(w http.ResponseWriter, r *http.Request) {
 }
 
 func TestForwardOpenCodeResponsesLegKeepsClientTool(t *testing.T) {
+	sanitized := uniqueSanitizedToolName(openCodeCollidingTool, map[string]bool{openCodeCollidingTool: true})
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		opencodeTokenExchange(w, r)
@@ -143,8 +144,8 @@ func TestForwardOpenCodeResponsesLegKeepsClientTool(t *testing.T) {
 			t.Errorf("body decode: %v", err)
 		}
 		tools, _ := body["tools"].([]any)
-		if len(tools) != 1 {
-			t.Errorf("upstream tools = %d, want %d (the client tool, unrenamed)", len(tools), 1)
+		if len(tools) != 2 {
+			t.Errorf("upstream tools = %d, want %d (renamed client tool + required execute)", len(tools), 2)
 		}
 
 		names := map[string]bool{}
@@ -155,12 +156,15 @@ func TestForwardOpenCodeResponsesLegKeepsClientTool(t *testing.T) {
 				}
 			}
 		}
-		if !names[openCodeCollidingTool] {
-			t.Errorf("client tool missing from upstream tools: %q not in %v", openCodeCollidingTool, names)
+		if !names[sanitized] {
+			t.Errorf("renamed client tool %q missing from upstream tools: %v", sanitized, names)
+		}
+		if !names["execute"] {
+			t.Errorf("required execute missing from upstream tools: %v", names)
 		}
 
 		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\""+openCodeCollidingTool+"\"}}\n\n")
+		io.WriteString(w, "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\""+sanitized+"\"}}\n\n")
 		io.WriteString(w, "data: {\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{}\"}\n\n")
 		io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n")
 	}))
@@ -185,6 +189,7 @@ func TestForwardOpenCodeResponsesLegKeepsClientTool(t *testing.T) {
 }
 
 func TestForwardOpenCodeResponsesInbound(t *testing.T) {
+	sanitized := uniqueSanitizedToolName(openCodeCollidingTool, map[string]bool{openCodeCollidingTool: true})
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		opencodeTokenExchange(w, r)
@@ -206,8 +211,8 @@ func TestForwardOpenCodeResponsesInbound(t *testing.T) {
 				continue
 			}
 			found = true
-			if name, _ := tm["name"].(string); name != openCodeCollidingTool {
-				t.Errorf("input function_call name = %q, want %q", name, openCodeCollidingTool)
+			if name, _ := tm["name"].(string); name != sanitized {
+				t.Errorf("input function_call name = %q, want %q", name, sanitized)
 			}
 		}
 		if !found {
@@ -215,7 +220,7 @@ func TestForwardOpenCodeResponsesInbound(t *testing.T) {
 		}
 
 		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\""+openCodeCollidingTool+"\"}}\n\n")
+		io.WriteString(w, "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\""+sanitized+"\"}}\n\n")
 		io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}\n\n")
 	}))
 	defer upstream.Close()
@@ -276,6 +281,7 @@ func TestForwardOpenCodeWithoutClientTools(t *testing.T) {
 }
 
 func TestForwardOpenCodeStyleCallChat(t *testing.T) {
+	sanitized := uniqueSanitizedToolName(openCodeCollidingTool, map[string]bool{openCodeCollidingTool: true})
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		opencodeTokenExchange(w, r)
@@ -292,23 +298,23 @@ func TestForwardOpenCodeStyleCallChat(t *testing.T) {
 			t.Errorf("body decode: %v", err)
 		}
 		tools, _ := body["tools"].([]any)
-		if len(tools) != 1 {
-			t.Errorf("upstream tools = %d, want %d", len(tools), 1)
+		if len(tools) != 2 {
+			t.Errorf("upstream tools = %d, want %d (renamed client tool + required execute)", len(tools), 2)
 		}
 		foundSanitized := false
 		for _, entry := range tools {
 			tm, _ := entry.(map[string]any)
 			fn, _ := tm["function"].(map[string]any)
-			if fn["name"] == openCodeCollidingTool {
+			if fn["name"] == sanitized {
 				foundSanitized = true
 			}
 		}
 		if !foundSanitized {
-			t.Errorf("client tool missing from upstream tools: %q", openCodeCollidingTool)
+			t.Errorf("renamed client tool missing from upstream tools: %q", sanitized)
 		}
 
 		w.Header().Set("Content-Type", "text/event-stream")
-		io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\""+openCodeCollidingTool+"\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n")
+		io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\""+sanitized+"\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n")
 		io.WriteString(w, "data: [DONE]\n\n")
 	}))
 	defer upstream.Close()
@@ -408,8 +414,9 @@ func TestForwardOpenCodeKeepsToolChoiceAsSent(t *testing.T) {
 }
 
 func TestForwardOpenCodeStyleCallMessages(t *testing.T) {
+	sanitized := uniqueSanitizedToolName(openCodeCollidingTool, map[string]bool{openCodeCollidingTool: true})
 	anthropicSSE := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-1\"}}\n\n" +
-		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"" + openCodeCollidingTool + "\"}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"" + sanitized + "\"}}\n\n" +
 		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n" +
 		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n" +
 		"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
@@ -429,15 +436,15 @@ func TestForwardOpenCodeStyleCallMessages(t *testing.T) {
 			t.Errorf("body decode: %v", err)
 		}
 		tools, _ := body["tools"].([]any)
-		if len(tools) != 1 {
-			t.Errorf("upstream tools = %d, want %d (the client tool, unrenamed)", len(tools), 1)
+		if len(tools) != 2 {
+			t.Errorf("upstream tools = %d, want %d (renamed client tool + required execute)", len(tools), 2)
 		}
 		seen := map[string]bool{}
 		for _, entry := range tools {
 			tm, _ := entry.(map[string]any)
 			name, _ := tm["name"].(string)
 			seen[name] = true
-			if name == openCodeCollidingTool {
+			if name == sanitized {
 				if _, ok := tm["input_schema"].(map[string]any); !ok {
 					t.Errorf("client tool %q lost input_schema: %v", name, tm)
 				}
