@@ -236,6 +236,9 @@ func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path
 			toolNameRestore = renameReservedToolNames(routeBody, openCodeReservedTools)
 			p.ensureOpenCodeHarness(routeBody)
 			ensureOpenCodeExecute(routeBody)
+			if notice := fillReasoningDefaults(routeBody, route.Defaults); notice != "" {
+				p.log.Printf("route %s/%s: %s — ignored", route.ModelName, pv.Name, notice)
+			}
 			routeBody["stream"] = true
 			routeBody["model"] = route.ModelName
 			reqBody, err = json.Marshal(routeBody)
@@ -244,6 +247,9 @@ func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path
 			toolNameRestore = renameReservedToolNames(routeBody, openCodeReservedTools)
 			p.ensureOpenCodeHarness(routeBody)
 			ensureOpenCodeExecute(routeBody)
+			if notice := fillReasoningDefaults(routeBody, route.Defaults); notice != "" {
+				p.log.Printf("route %s/%s: %s — ignored", route.ModelName, pv.Name, notice)
+			}
 			reqBody, reqPath, err = adapter.TranslateRequestWithResolver(routeBody, route.ModelName, p.mediaResolver(pv))
 		default: // responses
 			toolNameRestore, reqBody, reqPath, err = p.translateOpenCodeRoute(route, path, routeBody)

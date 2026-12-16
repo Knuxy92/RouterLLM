@@ -136,6 +136,9 @@ func (p *Proxy) translateOpenCodeRoute(route provider.Route, path string, routeB
 
 	reverse := renameReservedToolNames(routeBody, openCodeReservedTools)
 	ensureOpenCodeExecute(routeBody)
+	if notice := fillReasoningDefaults(routeBody, route.Defaults); notice != "" {
+		p.log.Printf("route %s/%s: %s — ignored", route.ModelName, route.Provider.Name, notice)
+	}
 	routeBody["stream"] = true
 	reqBody, reqPath, err := adapter.TranslateResponsesRequest(routeBody, route.ModelName)
 

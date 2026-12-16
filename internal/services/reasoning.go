@@ -119,6 +119,32 @@ func canonicalizeReasoning(body map[string]any, defaults model.RequestDefaults) 
 	return notice
 }
 
+// fillReasoningDefaults sets reasoning_effort from the route defaults
+// when the client body carries no reasoning settings at all. Client-sent
+// reasoning (any dialect key) is left exactly as sent. ThinkingBudget has
+// no wire form in the OpenAI dialect the upstream speaks (the reasoning
+// dialect rewrite drops it there too), so only the effort is filled.
+func fillReasoningDefaults(body map[string]any, defaults model.RequestDefaults) string {
+	for _, k := range []string{"reasoning_effort", "reasoning", "thinking", "enable_thinking", "thinking_budget", "include_reasoning"} {
+		if _, ok := body[k]; ok {
+			return ""
+		}
+	}
+	effort := normalizeReasoningEffort(defaults.ReasoningEffort)
+	notice := ""
+	if effort == "" && defaults.ReasoningEffort != "" {
+		notice = "unknown reasoning_effort " + defaults.ReasoningEffort
+	}
+	if defaults.EnableThinking != nil && !*defaults.EnableThinking {
+		effort = "none"
+	}
+	if effort != "" {
+		body["reasoning_effort"] = effort
+	}
+
+	return notice
+}
+
 // applyReasoningDialect rewrites the canonical keys into the outbound dialect
 // of an openai-style provider (openai | openrouter | qwen) in place.
 func applyReasoningDialect(body map[string]any, style string) {

@@ -784,3 +784,44 @@ func TestApplyReasoningDialect(t *testing.T) {
 		})
 	}
 }
+
+func TestFillReasoningDefaultsOnlyWhenAbsent(t *testing.T) {
+	// No reasoning keys on the body: the route default fills in.
+	body := map[string]any{"model": "m"}
+	if notice := fillReasoningDefaults(body, model.RequestDefaults{ReasoningEffort: "max"}); notice != "" {
+		t.Fatalf("notice = %q, want empty", notice)
+	}
+	if got := body["reasoning_effort"]; got != "max" {
+		t.Fatalf("reasoning_effort = %v, want max from defaults", got)
+	}
+
+	// A client-sent effort wins over the default.
+	body = map[string]any{"model": "m", "reasoning_effort": "low"}
+	fillReasoningDefaults(body, model.RequestDefaults{ReasoningEffort: "max"})
+	if got := body["reasoning_effort"]; got != "low" {
+		t.Fatalf("reasoning_effort = %v, want the client value low preserved", got)
+	}
+
+	// A client-sent reasoning map is left exactly as sent.
+	body = map[string]any{"model": "m", "reasoning": map[string]any{"effort": "high"}}
+	fillReasoningDefaults(body, model.RequestDefaults{ReasoningEffort: "max"})
+	if _, ok := body["reasoning_effort"]; ok {
+		t.Fatalf("reasoning_effort filled despite client reasoning map: %v", body)
+	}
+
+	// EnableThinking=false in defaults maps to effort none, like canonicalize.
+	body = map[string]any{"model": "m"}
+	fillReasoningDefaults(body, model.RequestDefaults{ReasoningEffort: "max", EnableThinking: boolPtr(false)})
+	if got := body["reasoning_effort"]; got != "none" {
+		t.Fatalf("reasoning_effort = %v, want none when defaults disable thinking", got)
+	}
+
+	// An unknown default effort fills nothing and reports the notice.
+	body = map[string]any{"model": "m"}
+	if notice := fillReasoningDefaults(body, model.RequestDefaults{ReasoningEffort: "mega"}); notice == "" {
+		t.Fatal("notice empty, want unknown-effort notice")
+	}
+	if _, ok := body["reasoning_effort"]; ok {
+		t.Fatalf("reasoning_effort filled from unknown default: %v", body)
+	}
+}
