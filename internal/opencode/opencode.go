@@ -2,11 +2,12 @@ package opencode
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
+	"crypto/sha1"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"strings"
 )
 
 const UserAgent = "opencode/latest/2.4.5/cli"
@@ -77,10 +78,12 @@ func newTraceIDs() (string, string, string) {
 // requests from a real client keep the exact identity it sent instead of
 // the placeholder values the gateway meters more harshly.
 type ClientIdentity struct {
-	UserAgent string
-	Client    string
-	Project   string
-	Accept    string
+	UserAgent       string
+	Client          string
+	Project         string
+	Accept          string
+	SessionAffinity string
+	ParentSessionID string
 }
 
 func SetHeaders(header http.Header, sessionID, requestID, orgID string) {
@@ -98,20 +101,28 @@ func SetHeadersIdentity(header http.Header, sessionID, requestID, orgID string, 
 		accept = "text/event-stream"
 	}
 	header.Set("Accept", accept)
-	header.Set("x-opencode-session", sessionID)
-	// Alternate spellings of the session header seen on the wire; the
-	// gateway keys off whichever it knows and ignores the rest.
-	header.Set("x-session-id", sessionID)
+	affinity := identity.SessionAffinity
+	if !strings.HasPrefix(affinity, "ses_") {
+		affinity = sessionID
+	}
+	// x-session-affinity is the root session (parent ?? fork source ?? own
+	// id, per upstream SessionAffinity.get); x-opencode-session-id carries
+	// the possibly-child session. Alternate spellings mirror the wire.
+	header.Set("x-opencode-session", affinity)
+	header.Set("x-session-id", affinity)
 	header.Set("x-opencode-session-id", sessionID)
-	header.Set("x-session-affinity", sessionID)
+	header.Set("x-session-affinity", affinity)
+	if identity.ParentSessionID != "" {
+		header.Set("x-opencode-parent-session-id", identity.ParentSessionID)
+	}
 	header.Set("x-opencode-request", requestID)
 	project := identity.Project
 	if project == "" {
-		// The gateway validates the project shape (64 hex, as the real
+		// The gateway validates the project shape (40 hex, as the real
 		// client sends); the old "global" fallback drew a soft 429 in
 		// live tests (2026-12-16). Derive a stable well-formed value
 		// from the session id instead.
-		sum := sha256.Sum256([]byte(sessionID))
+		sum := sha1.Sum([]byte(sessionID))
 		project = hex.EncodeToString(sum[:])
 	}
 	header.Set("x-opencode-project", project)

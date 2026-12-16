@@ -247,6 +247,16 @@ func clientOpenCodeIdentity(r *http.Request) (string, opencode.ClientIdentity) {
 		Accept:    strings.TrimSpace(r.Header.Get("Accept")),
 	}
 
+	for _, key := range []string{"X-Session-Affinity", "X-Opencode-Session", "X-Session-Id"} {
+		if v := strings.TrimSpace(r.Header.Get(key)); strings.HasPrefix(v, "ses_") {
+			identity.SessionAffinity = v
+			break
+		}
+	}
+	if v := strings.TrimSpace(r.Header.Get("X-Opencode-Parent-Session-Id")); strings.HasPrefix(v, "ses_") {
+		identity.ParentSessionID = v
+	}
+
 	return sessionID, identity
 }
 

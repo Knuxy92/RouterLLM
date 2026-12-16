@@ -118,7 +118,7 @@ func TestSetHeaders(t *testing.T) {
 			t.Fatalf("%s = %q, want %q", name, got, value)
 		}
 	}
-	if got := h.Get("X-Opencode-Project"); len(got) != 64 {
+	if got := h.Get("X-Opencode-Project"); len(got) != 40 {
 		t.Fatalf("X-Opencode-Project = %q, want 64-hex derived fallback", got)
 	}
 	// The trace pair: four-segment b3 and a root traceparent on the same

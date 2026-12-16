@@ -69,7 +69,7 @@ func assertOpenCodeIdentity(t *testing.T, r *http.Request) {
 			t.Errorf("%s = %q, want a value starting with %q", h.name, got, h.prefix)
 		}
 	}
-	if got := r.Header.Get("x-opencode-project"); len(got) != 64 || strings.Trim(got, "0123456789abcdef") != "" {
+	if got := r.Header.Get("x-opencode-project"); len(got) != 40 || strings.Trim(got, "0123456789abcdef") != "" {
 		t.Errorf("x-opencode-project = %q, want 64-hex derived fallback", got)
 	}
 	if got := r.Header.Get("x-opencode-client"); got != "cli" {
