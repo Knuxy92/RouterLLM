@@ -72,7 +72,7 @@ type yamlWarp struct {
 const (
 	warpDefaultProxy          = "http://127.0.0.1:40000"
 	warpDefaultBin            = "warp-cli"
-	warpDefaultRotateMax      = 10
+	warpDefaultRotateMax      = 0
 	warpDefaultRotateWindow   = 30 * time.Minute
 	warpDefaultSettle         = 4 * time.Second
 	warpDefaultVerifyAttempts = 3

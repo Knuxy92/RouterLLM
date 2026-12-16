@@ -251,3 +251,54 @@ func TestBucketIPv6ZeroHextetsStayInOneBucket(t *testing.T) {
 		t.Fatalf("bucket = %q, want the masked /64", a)
 	}
 }
+
+func TestRotateSkipsSpentBucket(t *testing.T) {
+	spentIP := "2a09:bac5:5757:101e::19b:36"
+	freshIP := "2a09:bac5:5750:25af::3c1:b"
+	probeCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probeCalls++
+		ip := freshIP
+		if probeCalls == 1 {
+			ip = spentIP
+		}
+		io.WriteString(w, "fl=abc\nip="+ip+"\nts=1\nwarp=on\n")
+	}))
+	defer srv.Close()
+
+	var calls []string
+	m := newTestManager(srv.URL)
+	m.bucket = "2a09:bac5:5754:2723::"
+	m.run = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		calls = append(calls, strings.Join(args, " "))
+
+		return nil, nil
+	}
+	m.MarkSpent("2a09:bac5:5757:101e::")
+
+	if !m.Rotate(context.Background()) {
+		t.Fatal("Rotate failed although a fresh bucket followed the spent one")
+	}
+	if m.bucket != "2a09:bac5:5750:25af::" {
+		t.Fatalf("bucket = %q, want the fresh /64 (spent bucket skipped)", m.bucket)
+	}
+	if got := countCalls(calls, "disconnect"); got != 2 {
+		t.Fatalf("disconnect calls = %d, want 2 (spent bucket rejected, then fresh)", got)
+	}
+	if !m.IsSpent("2a09:bac5:5757:101e::") {
+		t.Fatal("spent mark lost")
+	}
+}
+
+func TestSpentMarksExpireNextUTCDay(t *testing.T) {
+	m := newTestManager("http://127.0.0.1:1")
+	m.now = func() time.Time { return time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC) }
+	m.MarkSpent("2a09:bac5:5757:101e::")
+	if !m.IsSpent("2a09:bac5:5757:101e::") {
+		t.Fatal("bucket not spent on the day it was marked")
+	}
+	m.now = func() time.Time { return time.Date(2026, 12, 17, 0, 0, 1, 0, time.UTC) }
+	if m.IsSpent("2a09:bac5:5757:101e::") {
+		t.Fatal("spent mark survived the 00:00 UTC reset")
+	}
+}

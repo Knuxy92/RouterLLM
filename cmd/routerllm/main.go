@@ -110,6 +110,7 @@ func main() {
 	registry := provider.NewRegistry(cfg.Providers, cfg.Routes, cfg.Cooldown)
 	proxy := services.NewProxy(registry, cfg.Client, logger, debug, advancedDebug, cfg.ForceStream, cfg.ForwardClientHeaders, cfg.AllowClientHeaders, cfg.SystemPrompt)
 	proxy.SetOpencodeSystemPrompt(cfg.OpencodeSystemPrompt)
+	proxy.SetRelayRecycler(relay.Default())
 	proxy.SetDedupeTools(cfg.DedupeTools)
 	proxy.SetClampToolSchemas(cfg.ClampToolSchemas, cfg.ToolSchemaMaxDepth)
 

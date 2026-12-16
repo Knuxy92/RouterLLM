@@ -82,6 +82,14 @@ type Proxy struct {
 	// atomics here and keeps the interface type usable.
 	warpMu      sync.Mutex
 	warpRotator warpRotator
+	relayMu     sync.Mutex
+	// relayRecycler recycles the TLS relay child after an egress rotation
+	// so warm connections do not survive onto the new bucket.
+	relayRecycler relayRecycler
+	// egressHuntMu single-flights open-egress hunts: one send at a time
+	// rotates/probes for a fresh bucket while concurrent sends wait instead
+	// of flipping the shared tunnel under each other's retries.
+	egressHuntMu sync.Mutex
 }
 
 // warpRotator is the slice of the warp manager the proxy needs. Keeping it an
@@ -89,6 +97,14 @@ type Proxy struct {
 type warpRotator interface {
 	Rotate(ctx context.Context) bool
 	Status() warp.Snapshot
+	MarkSpent(bucket string)
+	IsSpent(bucket string) bool
+}
+
+// relayRecycler is the slice of the relay manager the proxy needs to drop
+// warm connections after an egress rotation.
+type relayRecycler interface {
+	Recycle(ctx context.Context, baseURL string) error
 }
 
 // SetWarp installs the egress rotator used when an opencode leg hits its free
@@ -128,6 +144,43 @@ func (p *Proxy) WarpStatus() *warp.Snapshot {
 	snapshot := r.Status()
 
 	return &snapshot
+}
+
+// SetRelayRecycler installs the relay child recycler used after an egress
+// rotation. Passing nil disables recycling (hunts still probe and retry).
+func (p *Proxy) SetRelayRecycler(r relayRecycler) {
+	p.relayMu.Lock()
+	p.relayRecycler = r
+	p.relayMu.Unlock()
+}
+
+func (p *Proxy) warpRotatorInstance() warpRotator {
+	p.warpMu.Lock()
+	defer p.warpMu.Unlock()
+
+	return p.warpRotator
+}
+
+func (p *Proxy) warpBucket() string {
+	r := p.warpRotatorInstance()
+	if r == nil {
+		return ""
+	}
+
+	return r.Status().Bucket
+}
+
+func (p *Proxy) markWarpSpent(bucket string) {
+	if r := p.warpRotatorInstance(); r != nil {
+		r.MarkSpent(bucket)
+	}
+}
+
+func (p *Proxy) relayRecyclerInstance() relayRecycler {
+	p.relayMu.Lock()
+	defer p.relayMu.Unlock()
+
+	return p.relayRecycler
 }
 
 // debug controls the per-request routing trace (which model, which provider

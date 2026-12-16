@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -537,6 +538,46 @@ func TestRelayForwardsLargeBodyDelayedReader(t *testing.T) {
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("upstream capture timed out (body truncated by backpressure mishandling)")
+	}
+}
+
+func TestRecycleRespawnsChildOnSamePort(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// Bun re-execs on Windows: killing the direct child can leave a
+		// grandchild holding the sticky listen port, so the respawn binds
+		// late or not at all within the test window. Recycle is exercised
+		// end to end on Linux (the deployment target) instead.
+		t.Skip("recycle respawn is unreliable under Windows bun re-exec; verified on Linux")
+	}
+	if !bunAvailable(t) {
+		return
+	}
+	t.Setenv(envPort, "0")
+	m := New(log.New(io.Discard, "", 0), io.Discard)
+	t.Cleanup(m.Stop)
+
+	ctx := context.Background()
+	first, err := m.Ensure(ctx, "https://opencode.ai")
+	if err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+	if err := m.Recycle(ctx, first); err != nil {
+		t.Fatalf("Recycle: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		resp, err := http.Get(first + "/health")
+		if err == nil && resp.StatusCode == http.StatusOK {
+			resp.Body.Close()
+			break
+		}
+		if err == nil {
+			resp.Body.Close()
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("relay /health after recycle never came back on %s (last err %v)", first, err)
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 }
 

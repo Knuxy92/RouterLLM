@@ -661,11 +661,7 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 	pv.RecordRequest()
 	var lastStatus int
 	var lastErrBody []byte
-	// IP-retry budget for this send, enforced in the opencode 429 branch:
-	// fresh WARP buckets can themselves be spent, so a single rotation does
-	// not prove the quota is gone. The warp manager's per-window cap still
-	// bounds the global rotation rate across sends.
-	warpRotations := 0
+	// Egress hunting lives in the opencode 429 branch (proxy_opencode_hunt.go).
 
 	// One user send keeps one OpenCode session across every key attempt and
 	// retry — the native CLI never rotates the session mid-conversation.
@@ -914,25 +910,32 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 				r2.Body.Close()
 				// A spent free-tier bucket is per egress network, not per
 				// account: reconnecting WARP moves the whole leg onto a fresh
-				// bucket, so the same key can retry immediately. A fresh
-				// bucket can itself already be spent (WARP egress /64s are
-				// shared), so rotate and retry again after each refused
-				// attempt until the per-send cap (openCodeMaxWarpRotations)
-				// or the manager's per-window cap stops it; only then fall
-				// through to the pool/wait handling below. The rotation is
-				// not a transient retry — the retry counter stays where it
-				// was so the normal backoff budget is untouched. A bolt
-				// anonymous attempt with a live pool keeps a single
-				// rotation before falling through to that pool.
-				rotationLimit := openCodeMaxWarpRotations
-				if key == opencodeAnonKey && pv.Keys.AliveCount() > 0 {
-					rotationLimit = 1
-				}
-				if warpRotations < rotationLimit && p.rotateWarp(r.Context()) {
-					warpRotations++
-					p.log.Printf("opencode 429 via %s — rotated warp egress (%d/%d), retrying", pv.Name, warpRotations, rotationLimit)
-					retry--
-					continue
+				// bucket, so the same key can retry immediately. Hunt for an
+				// open bucket instead of retrying the real prompt blind: the
+				// hunt (single-flight across sends) marks spent buckets,
+				// rotates, recycles the relay child, and screens each new
+				// bucket with a tiny probe through the relay — unlimited
+				// rotations until a probe passes or the client disconnects.
+				// The hunt is not a transient retry — the retry counter
+				// stays where it was so the normal backoff budget is
+				// untouched. A bolt anonymous attempt with a live pool keeps
+				// a single hunted rotation before falling through to it.
+				if rotator := p.warpRotatorInstance(); rotator != nil {
+					maxRotations := -1
+					if key == opencodeAnonKey && pv.Keys.AliveCount() > 0 {
+						maxRotations = 1
+					}
+					outcome, rotations := p.huntOpenEgress(r.Context(), pv, key, call, opencodeSessionID, rotator.Status().Bucket, maxRotations)
+					if outcome == huntCancelled {
+						lastStatus = r2.StatusCode
+						lastErrBody = eb
+						return nil, lastStatus, lastErrBody, true
+					}
+					if outcome == huntFresh {
+						p.log.Printf("opencode 429 via %s — fresh warp egress %s after %d rotation(s) (probe ok), retrying", pv.Name, p.warpBucket(), rotations)
+						retry--
+						continue
+					}
 				}
 				if key == opencodeAnonKey && pv.Keys.AliveCount() > 0 {
 					// Bolt with a live login pool: fall through to it now

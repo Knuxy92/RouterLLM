@@ -47,6 +47,7 @@ type Snapshot struct {
 	Bucket         string `json:"bucket,omitempty"`
 	RotationsUsed  int    `json:"rotations_used"`
 	RotationsLeft  int    `json:"rotations_left"`
+	SpentBlocks    int    `json:"spent_blocks"`
 	LastRotateUnix int64  `json:"last_rotate_unix,omitempty"`
 	LastError      string `json:"last_error,omitempty"`
 }
@@ -69,6 +70,7 @@ type Manager struct {
 	mu       sync.Mutex
 	bucket   string
 	rotated  []time.Time
+	spent    map[string]string // block -> UTC day marked spent; quota resets at 00:00 UTC
 	lastErr  string
 	lastUnix int64
 	rotateMu sync.Mutex
@@ -86,6 +88,7 @@ func New(cfg Config, logf func(string, ...any)) *Manager {
 		now:     time.Now,
 		sleep:   sleepCtx,
 		logFunc: logf,
+		spent:   map[string]string{},
 	}
 	if cfg.Proxy != "" {
 		if pu, err := url.Parse(cfg.Proxy); err == nil {
@@ -229,6 +232,10 @@ func (m *Manager) Rotate(ctx context.Context) bool {
 			m.logFunc("warp: attempt %d kept bucket %s — retrying", attempt, bucket)
 			continue
 		}
+		if m.IsSpent(bucket) {
+			m.logFunc("warp: attempt %d landed on spent bucket %s — reconnecting again", attempt, bucket)
+			continue
+		}
 
 		m.mu.Lock()
 		m.bucket = bucket
@@ -257,6 +264,7 @@ func (m *Manager) Status() Snapshot {
 	if left < 0 {
 		left = 0
 	}
+	m.pruneSpentLocked()
 
 	return Snapshot{
 		Enabled:        m.cfg.Enabled,
@@ -264,8 +272,54 @@ func (m *Manager) Status() Snapshot {
 		Bucket:         m.bucket,
 		RotationsUsed:  used,
 		RotationsLeft:  left,
+		SpentBlocks:    len(m.spent),
 		LastRotateUnix: m.lastUnix,
 		LastError:      m.lastErr,
+	}
+}
+
+// MarkSpent records a bucket as exhausted for the current UTC day, so later
+// rotations skip it instead of landing back on a known-spent block (WARP
+// hands out a small rotating pool whose members repeat). An empty bucket
+// marks the currently recorded one. Marks expire at 00:00 UTC, when the
+// gateway resets every block.
+func (m *Manager) MarkSpent(bucket string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if bucket == "" {
+		bucket = m.bucket
+	}
+	if bucket == "" {
+		return
+	}
+	if m.spent == nil {
+		m.spent = map[string]string{}
+	}
+	m.pruneSpentLocked()
+	m.spent[bucket] = m.now().UTC().Format("2006-01-02")
+}
+
+// IsSpent reports whether a bucket was marked spent for today (UTC).
+func (m *Manager) IsSpent(bucket string) bool {
+	if bucket == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.pruneSpentLocked()
+	_, ok := m.spent[bucket]
+
+	return ok
+}
+
+func (m *Manager) pruneSpentLocked() {
+	today := m.now().UTC().Format("2006-01-02")
+	for bucket, day := range m.spent {
+		if day != today {
+			delete(m.spent, bucket)
+		}
 	}
 }
 

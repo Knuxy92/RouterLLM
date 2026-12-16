@@ -176,6 +176,74 @@ func (m *Manager) SetEgressProxy(proxy string) {
 	}
 }
 
+// Recycle stops the supervised relay child serving baseURL (matched by
+// origin, or by true upstream) and immediately respawns a fresh one on the
+// same sticky port. Callers use it after the egress underneath the child
+// rotated, so no pooled connection or warm tunnel state survives into the
+// next request. A baseURL with no supervised child (direct mode) is a no-op.
+func (m *Manager) Recycle(ctx context.Context, baseURL string) error {
+	upstream := UpstreamFor(strings.TrimRight(strings.TrimSpace(baseURL), "/"))
+
+	m.mu.Lock()
+	var stale []*proc
+	for key, p := range m.procs {
+		if sameOrigin(baseURL, p.baseURL()) || p.upstream == upstream {
+			stale = append(stale, p)
+			delete(m.procs, key)
+		}
+	}
+	m.mu.Unlock()
+
+	if len(stale) == 0 {
+		return nil
+	}
+	for _, p := range stale {
+		killChildTree(p)
+		p.cancel()
+	}
+	for _, p := range stale {
+		select {
+		case <-p.done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	// A killed child can linger on the sticky port briefly (notably a
+	// re-exec'd grandchild on Windows); respawning onto a still-held port
+	// would health-check against the dying child and then lose the port.
+	// Wait for the listener to go away before Ensure binds it again.
+	port := stale[0].port
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 100*time.Millisecond)
+		if err != nil {
+			break
+		}
+		conn.Close()
+		time.Sleep(100 * time.Millisecond)
+	}
+	_, err := m.Ensure(ctx, stale[0].upstream)
+
+	return err
+}
+
+// killChildTree terminates the child's whole process tree. Plain context
+// cancel only kills the direct child; on Windows a re-exec'd bun grandchild
+// can survive holding the listen port, which would wedge the respawn.
+func killChildTree(p *proc) {
+	p.mu.Lock()
+	cmd := p.cmd
+	p.mu.Unlock()
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	if runtime.GOOS == "windows" {
+		_ = exec.Command("taskkill", "/PID", strconv.Itoa(cmd.Process.Pid), "/T", "/F").Run()
+
+		return
+	}
+	_ = cmd.Process.Kill()
+}
+
 // procKey identifies a child. The proxy is part of the key so a reload that
 // changes it spawns a fresh child instead of reusing one wired to the old
 // address.

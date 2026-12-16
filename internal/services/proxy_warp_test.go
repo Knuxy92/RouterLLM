@@ -2,6 +2,8 @@ package services
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -18,16 +20,35 @@ import (
 type fakeWarpRotator struct {
 	rotate  bool
 	rotated int
+	bucket  string
+	seq     int
+	spent   map[string]bool
 }
 
 func (f *fakeWarpRotator) Rotate(context.Context) bool {
 	f.rotated++
+	if !f.rotate {
+		return false
+	}
+	f.seq++
+	f.bucket = fmt.Sprintf("bucket-%d", f.seq)
 
-	return f.rotate
+	return true
 }
 
 func (f *fakeWarpRotator) Status() warp.Snapshot {
-	return warp.Snapshot{Enabled: true}
+	return warp.Snapshot{Enabled: true, Bucket: f.bucket}
+}
+
+func (f *fakeWarpRotator) MarkSpent(bucket string) {
+	if f.spent == nil {
+		f.spent = map[string]bool{}
+	}
+	f.spent[bucket] = true
+}
+
+func (f *fakeWarpRotator) IsSpent(bucket string) bool {
+	return f.spent[bucket]
 }
 
 func opencodeLimitBody() string {
@@ -64,11 +85,13 @@ func TestOpencode429RotatesWarpAndRetries(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200 after the rotated retry", resp.StatusCode)
 	}
-	if attempts != 3 {
-		t.Fatalf("upstream attempts = %d, want 3 (429, rotate+retry, 429, rotate+retry)", attempts)
+	// Attempts: real 429, hunt probe 429 on the spent bucket, rotate,
+	// probe 200 on the fresh bucket, real retry 200.
+	if attempts != 4 {
+		t.Fatalf("upstream attempts = %d, want 4 (429, probe, rotate, probe, retry)", attempts)
 	}
-	if rotator.rotated != 2 {
-		t.Fatalf("rotations = %d, want 2 (a fresh bucket can itself be spent)", rotator.rotated)
+	if rotator.rotated != 1 {
+		t.Fatalf("rotations = %d, want 1", rotator.rotated)
 	}
 }
 
@@ -102,8 +125,8 @@ func TestOpencode429WithoutRotationKeepsOldBehaviour(t *testing.T) {
 	if err := send(); err == nil {
 		t.Fatal("ForwardRaw succeeded although the bucket never changed")
 	}
-	if attempts != 1 {
-		t.Fatalf("upstream attempts = %d, want 1 (one hit, then the free-limit wait)", attempts)
+	if attempts != 2 {
+		t.Fatalf("upstream attempts = %d, want 2 (real hit + hunt probe, then the rotation-failure pause)", attempts)
 	}
 	if rotator.rotated != 1 {
 		t.Fatalf("rotation attempts = %d, want 1", rotator.rotated)
@@ -113,10 +136,32 @@ func TestOpencode429WithoutRotationKeepsOldBehaviour(t *testing.T) {
 	if err := send(); err == nil {
 		t.Fatal("second ForwardRaw succeeded although the bucket never changed")
 	}
-	if attempts != 2 {
-		t.Fatalf("upstream attempts = %d after two sends, want 2 (no local gate)", attempts)
+	if attempts != 4 {
+		t.Fatalf("upstream attempts = %d after two sends, want 4 (no local gate)", attempts)
 	}
 	if rotator.rotated != 2 {
 		t.Fatalf("rotation attempts = %d after two sends, want 2", rotator.rotated)
+	}
+}
+
+func TestShrinkProbeBodyKeepsShapeAndFloorsTokens(t *testing.T) {
+	in := []byte(`{"model":"m","messages":[{"role":"user","content":"huge"},{"role":"assistant","content":"hi"}],"tools":[{"type":"function"}],"max_tokens":9000,"stream":true}`)
+	out := shrinkProbeBody(in)
+	var doc map[string]any
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatalf("probe body unmarshal: %v", err)
+	}
+	msgs, _ := doc["messages"].([]any)
+	if len(msgs) != 1 {
+		t.Fatalf("probe messages = %d, want 1 tiny turn", len(msgs))
+	}
+	if tools, _ := doc["tools"].([]any); len(tools) != 1 {
+		t.Fatalf("probe tools = %d, want the caller's tools preserved", len(tools))
+	}
+	if doc["max_tokens"] != float64(16) {
+		t.Fatalf("probe max_tokens = %v, want gateway floor 16", doc["max_tokens"])
+	}
+	if doc["stream"] != false {
+		t.Fatalf("probe stream = %v, want false", doc["stream"])
 	}
 }

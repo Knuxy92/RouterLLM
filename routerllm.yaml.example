@@ -54,7 +54,7 @@ system_prompt_file_opencode: system_prompt_opencode.txt
 #   proxy: http://127.0.0.1:40000  # WARP proxy-mode listener (HTTP CONNECT + SOCKS5)
 #   warp_bin: warp-cli             # override the CLI path
 #   rotate_on_limit: true          # rotate when an opencode leg answers 429
-#   rotate_max: 10                 # successful rotations per window (0 = unlimited)
+#   rotate_max: 0                  # successful rotations per window (0 = unlimited)
 #   rotate_window: 30m
 #   settle: 4s                     # delay after connect before the verify probe
 #   verify_attempts: 3             # retries when the reconnect keeps the same bucket
