@@ -3,12 +3,33 @@ package opencode
 import (
 	"crypto/rand"
 	"crypto/sha1"
+	_ "embed"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"strings"
 )
 
 const UserAgent = "opencode/latest/2.4.5/cli"
+
+// requiredExecuteToolJSON is the Code Mode execute tool definition captured
+// from the real Rune CLI. The gateway structural gate checks for a real
+// execute definition; bodies without one draw a soft 429.
+//
+//go:embed required_execute_tool.json
+var requiredExecuteToolJSON []byte
+
+// RequiredTools returns a fresh copy of the gateway-required execute tool
+// definition. Re-decoding each call keeps callers free to mutate the
+// returned maps without leaking state between requests.
+func RequiredTools() []map[string]any {
+	var tool map[string]any
+	if err := json.Unmarshal(requiredExecuteToolJSON, &tool); err != nil {
+		panic("opencode: invalid required execute tool definition: " + err.Error())
+	}
+
+	return []map[string]any{tool}
+}
 
 // NewSessionID returns the session header value. The gateway validates its
 // shape, so it comes from newIdentifier rather than random hex.

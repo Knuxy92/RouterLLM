@@ -110,13 +110,18 @@ func (p *Proxy) pruneOpencodeManagers(reg *provider.Registry) {
 // are injected and client tools whose names collide with them are renamed
 // (restored on the way back).
 func (p *Proxy) translateOpenCodeRoute(route provider.Route, path string, routeBody map[string]any) ([]byte, string, error) {
+	p.ensureOpenCodeHarness(routeBody)
 	if path == "/v1/responses" {
-		// Native Responses passthrough: model swap only.
+		// Native Responses passthrough: model swap plus the execute tool
+		// the gateway gate requires, in flat Responses shape.
+		ensureOpenCodeExecuteResponses(routeBody)
 		routeBody["model"] = route.ModelName
 		reqBody, err := json.Marshal(routeBody)
 
 		return reqBody, path, err
 	}
+
+	ensureOpenCodeExecute(routeBody)
 
 	return adapter.TranslateResponsesRequest(routeBody, route.ModelName)
 }

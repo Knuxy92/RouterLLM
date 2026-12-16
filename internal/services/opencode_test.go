@@ -249,8 +249,8 @@ func TestForwardOpenCodeWithoutClientTools(t *testing.T) {
 			t.Errorf("body decode: %v", err)
 		}
 		tools, _ := body["tools"].([]any)
-		if len(tools) != 0 {
-			t.Errorf("upstream tools = %d, want 0 (passthrough injects nothing)", len(tools))
+		if len(tools) != 1 {
+			t.Errorf("upstream tools = %d, want exactly the injected execute tool", len(tools))
 		}
 
 		w.Header().Set("Content-Type", "text/event-stream")

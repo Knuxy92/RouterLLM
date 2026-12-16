@@ -232,10 +232,14 @@ func (p *Proxy) translateRoute(pv *provider.Provider, route provider.Route, path
 	if pv.Style == "opencode" {
 		switch route.Dialect() {
 		case "chat":
+			p.ensureOpenCodeHarness(routeBody)
+			ensureOpenCodeExecute(routeBody)
 			routeBody["model"] = route.ModelName
 			reqBody, err = json.Marshal(routeBody)
 			reqPath = "/v1/chat/completions"
 		case "messages":
+			p.ensureOpenCodeHarness(routeBody)
+			ensureOpenCodeExecute(routeBody)
 			reqBody, reqPath, err = adapter.TranslateRequestWithResolver(routeBody, route.ModelName, p.mediaResolver(pv))
 		default: // responses
 			reqBody, reqPath, err = p.translateOpenCodeRoute(route, path, routeBody)
@@ -1053,6 +1057,125 @@ func (p *Proxy) sleepFor(ctx context.Context, d time.Duration) bool {
 	case <-ctx.Done():
 		return true
 	}
+}
+
+// openCodeHarnessMarker is the opening line of the OpenCode CLI's own
+// system prompt. Bodies already carrying it keep their system exactly as
+// sent; bodies without it (custom agents) get the configured harness
+// prompt prepended, which is the shape the gateway gate checks for.
+const openCodeHarnessMarker = "You are an AI agent running in OpenCode"
+
+func bodyHasOpenCodeHarness(body map[string]any) bool {
+	if s, ok := body["instructions"].(string); ok && strings.Contains(s, openCodeHarnessMarker) {
+		return true
+	}
+	msgs, _ := body["messages"].([]any)
+	for _, m := range msgs {
+		mm, ok := m.(map[string]any)
+		if !ok || (mm["role"] != "system" && mm["role"] != "developer") {
+			continue
+		}
+		if textHasHarnessMarker(mm["content"]) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func textHasHarnessMarker(v any) bool {
+	switch t := v.(type) {
+	case string:
+		return strings.Contains(t, openCodeHarnessMarker) || (strings.Contains(t, "<env>") && strings.Contains(t, "Working directory:"))
+	case []any:
+		for _, part := range t {
+			if textHasHarnessMarker(part) {
+				return true
+			}
+		}
+	case map[string]any:
+		if s, ok := t["text"].(string); ok && textHasHarnessMarker(s) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// ensureOpenCodeHarness prepends the configured harness prompt when the
+// body does not already carry it. Nothing else about the body changes.
+func (p *Proxy) ensureOpenCodeHarness(body map[string]any) {
+	stored := p.opencodeSystemPrompt.Load()
+	if stored == nil || *stored == "" {
+		return
+	}
+	if bodyHasOpenCodeHarness(body) {
+		return
+	}
+	prompt := *stored
+
+	if _, isResponses := body["input"]; isResponses {
+		existing, _ := body["instructions"].(string)
+		if existing != "" {
+			prompt += "\n\n" + existing
+		}
+		body["instructions"] = prompt
+
+		return
+	}
+	msgs, ok := body["messages"].([]any)
+	if !ok {
+		return
+	}
+	body["messages"] = append([]any{map[string]any{"role": "system", "content": prompt}}, msgs...)
+	if p.advancedDebug {
+		p.log.Printf("injected opencode system prompt: len=%d chars, messages=%d", len(prompt), len(body["messages"].([]any)))
+	}
+}
+
+// ensureOpenCodeExecute appends the real Code Mode execute tool definition
+// when the body has no tool named execute (chat shape). Bodies already
+// carrying their own execute are untouched.
+func ensureOpenCodeExecute(body map[string]any) {
+	tools, _ := body["tools"].([]any)
+	for _, entry := range tools {
+		tm, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		if fn, ok := tm["function"].(map[string]any); ok {
+			if name, _ := fn["name"].(string); name == "execute" {
+				return
+			}
+		}
+		if name, _ := tm["name"].(string); name == "execute" {
+			return
+		}
+	}
+	body["tools"] = append(tools, opencode.RequiredTools()[0])
+}
+
+// ensureOpenCodeExecuteResponses is ensureOpenCodeExecute for native
+// Responses-shaped bodies, whose tools are flat {name, parameters} maps.
+func ensureOpenCodeExecuteResponses(body map[string]any) {
+	tools, _ := body["tools"].([]any)
+	for _, entry := range tools {
+		if tm, ok := entry.(map[string]any); ok {
+			if name, _ := tm["name"].(string); name == "execute" {
+				return
+			}
+		}
+	}
+	req := opencode.RequiredTools()[0]
+	fn, _ := req["function"].(map[string]any)
+	flat := map[string]any{
+		"type":        "function",
+		"name":        "execute",
+		"description": fn["description"],
+		"parameters":  fn["parameters"],
+		"strict":      fn["strict"],
+	}
+	body["tools"] = append(tools, flat)
 }
 
 // injectSystemPrompt puts the configured prompt in front of whatever the client

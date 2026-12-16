@@ -112,8 +112,9 @@ func TestForwardOpencodeAnonymousSendsPublicKey(t *testing.T) {
 	}
 	// Passthrough: nothing is injected for opencode legs — the upstream body
 	// is the client body (anonChatBody has one user turn and no tools).
-	if tools, ok := upstreamBody["tools"]; ok && len(tools.([]any)) != 0 {
-		t.Errorf("upstream tools = %v, want none injected", tools)
+	tools, _ := upstreamBody["tools"].([]any)
+	if len(tools) != 1 {
+		t.Errorf("upstream tools = %d, want exactly the injected execute tool", len(tools))
 	}
 	if upstreamBody["model"] != "up-model" {
 		t.Errorf("upstream model = %v, want the route model", upstreamBody["model"])
