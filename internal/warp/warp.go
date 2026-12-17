@@ -61,6 +61,22 @@ var ErrDisabled = errors.New("warp: rotation disabled")
 // (RotateMax rotations per RotateWindow) is already spent.
 var ErrCapped = errors.New("warp: rotation cap reached")
 
+// ErrNoFreshBucket means every reconnect attempt landed on the previous
+// bucket or on a bucket already marked spent for today: WARP has no fresh
+// egress left to offer right now. It is permanent for the current gate
+// round (retrying Rotate in a tight loop would only reconnect onto the
+// same spent pool), so callers fall back to their normal wait instead of
+// spinning the tunnel.
+var ErrNoFreshBucket = errors.New("warp: no fresh bucket")
+
+// errKeptBucket / errSpentBucket classify a single failed reconnect
+// attempt: the probe succeeded, but the bucket is not usable because it
+// is the one we left on, or it is already marked spent.
+var (
+	errKeptBucket  = errors.New("kept bucket")
+	errSpentBucket = errors.New("spent bucket")
+)
+
 const (
 	defaultCommandTimeout = 15 * time.Second
 	defaultAttemptTimeout = 45 * time.Second
@@ -230,11 +246,13 @@ func (m *Manager) Ensure(ctx context.Context) error {
 }
 
 // Rotate reconnects WARP until the egress lands on a bucket different from
-// the one recorded last, or the attempts run out. It returns true only when
-// a new bucket was verified, which is the caller's cue to retry the
-// request. A permanent failure — rotation disabled, or the rotation cap
-// for the current window already spent — returns ErrDisabled or ErrCapped;
-// every other failure is transient and returns the wrapped cause.
+// the one recorded last and not marked spent, or the attempts run out. It
+// returns true only when a new bucket was verified, which is the caller's
+// cue to retry the request. A permanent failure — rotation disabled, the
+// rotation cap for the current window already spent, or every attempt
+// landing on the previous/spent pool (ErrNoFreshBucket) — returns
+// ErrDisabled, ErrCapped, or ErrNoFreshBucket; every other failure is
+// transient and returns the wrapped cause.
 func (m *Manager) Rotate(ctx context.Context) (bool, error) {
 	if !m.cfg.Enabled || !m.cfg.RotateOnLimit {
 		return false, ErrDisabled
@@ -269,6 +287,7 @@ func (m *Manager) Rotate(ctx context.Context) (bool, error) {
 	// warp-cli is killed and Rotate returns instead of hanging forever.
 	detached := context.WithoutCancel(ctx)
 	var lastRetryErr error
+	staleOnly := true
 	for attempt := 1; attempt <= m.cfg.VerifyAttempts; attempt++ {
 		attemptCtx, cancelAttempt := context.WithTimeout(detached, m.effectiveAttemptTimeout())
 		rotated, retryErr, err := m.rotateAttempt(attemptCtx, previous, attempt)
@@ -280,6 +299,16 @@ func (m *Manager) Rotate(ctx context.Context) (bool, error) {
 			return true, nil
 		}
 		lastRetryErr = retryErr
+		if !errors.Is(retryErr, errKeptBucket) && !errors.Is(retryErr, errSpentBucket) {
+			staleOnly = false
+		}
+	}
+
+	if staleOnly && lastRetryErr != nil {
+		msg := fmt.Sprintf("no fresh bucket after %d attempt(s): %v", m.cfg.VerifyAttempts, lastRetryErr)
+		m.recordErr(msg)
+
+		return false, fmt.Errorf("warp: %w: %v", ErrNoFreshBucket, lastRetryErr)
 	}
 
 	msg := fmt.Sprintf("no new bucket after %d attempt(s)", m.cfg.VerifyAttempts)
@@ -330,12 +359,12 @@ func (m *Manager) rotateAttempt(ctx context.Context, previous string, attempt in
 	if bucket == previous {
 		m.logFunc("warp: attempt %d kept bucket %s — retrying", attempt, bucket)
 
-		return false, fmt.Errorf("attempt %d kept bucket %s", attempt, bucket), nil
+		return false, fmt.Errorf("attempt %d kept bucket %s: %w", attempt, bucket, errKeptBucket), nil
 	}
 	if m.IsSpent(bucket) {
 		m.logFunc("warp: attempt %d landed on spent bucket %s — reconnecting again", attempt, bucket)
 
-		return false, fmt.Errorf("attempt %d landed on spent bucket %s", attempt, bucket), nil
+		return false, fmt.Errorf("attempt %d landed on spent bucket %s: %w", attempt, bucket, errSpentBucket), nil
 	}
 
 	m.mu.Lock()

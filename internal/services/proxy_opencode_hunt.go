@@ -16,7 +16,8 @@ const (
 	// retry their real request on it.
 	huntFresh huntOutcome = iota
 	// huntExhausted means rotation is permanently unavailable for this
-	// round (disabled or capped); callers keep their pre-gate fallback.
+	// round (disabled, capped, or no fresh bucket left in the pool);
+	// callers keep their pre-gate fallback.
 	huntExhausted
 	// huntCancelled means the client context ended while waiting or
 	// rotating.
@@ -29,7 +30,8 @@ const (
 // gateway — after the gate opens each caller retries its own real request,
 // which is what proves the new bucket usable. Transient rotation failures
 // retry after egressRetryDelay until the context ends; permanent failures
-// (warp.ErrDisabled / warp.ErrCapped) finish the round exhausted at once.
+// (warp.ErrDisabled / warp.ErrCapped / warp.ErrNoFreshBucket) finish the
+// round exhausted at once.
 // The deferred finishLeader releases the gate on every path out, panic
 // included, so followers can never wait on a leader that is gone.
 func (p *Proxy) leadEgressHunt(ctx context.Context) (outcome huntOutcome, rotations int) {
@@ -51,7 +53,7 @@ func (p *Proxy) leadEgressHunt(ctx context.Context) (outcome huntOutcome, rotati
 
 			return outcome, rotations
 		}
-		if errors.Is(err, warp.ErrDisabled) || errors.Is(err, warp.ErrCapped) {
+		if errors.Is(err, warp.ErrDisabled) || errors.Is(err, warp.ErrCapped) || errors.Is(err, warp.ErrNoFreshBucket) {
 			p.log.Printf("opencode egress gate: warp rotation unavailable (%v), giving up this round", err)
 			outcome = huntExhausted
 

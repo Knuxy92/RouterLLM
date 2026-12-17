@@ -97,6 +97,9 @@ func TestRotateReturnsFalseWhenSameBucketRepeats(t *testing.T) {
 	if err == nil {
 		t.Fatal("Rotate returned a nil error after the bucket repeated")
 	}
+	if !errors.Is(err, ErrNoFreshBucket) {
+		t.Fatalf("a repeated bucket across every attempt = %v, want ErrNoFreshBucket", err)
+	}
 	if errors.Is(err, ErrDisabled) || errors.Is(err, ErrCapped) {
 		t.Fatalf("a repeated bucket is transient, got permanent %v", err)
 	}
@@ -399,6 +402,69 @@ func TestRotateSkipsSpentBucket(t *testing.T) {
 	}
 	if !m.IsSpent("2a09:bac5:5757:101e::") {
 		t.Fatal("spent mark lost")
+	}
+}
+
+func TestRotateNoFreshBucketWhenEveryBucketSpent(t *testing.T) {
+	spentIP := "2a09:bac5:5757:101e::19b:36"
+	srv := traceServer(t, spentIP, "on")
+	defer srv.Close()
+
+	var calls []string
+	m := newTestManager(srv.URL)
+	m.cfg.VerifyAttempts = 2
+	m.bucket = "2a09:bac5:5754:2723::"
+	m.run = func(_ context.Context, name string, args ...string) ([]byte, error) {
+		calls = append(calls, strings.Join(args, " "))
+
+		return nil, nil
+	}
+	m.MarkSpent("2a09:bac5:5757:101e::")
+
+	ok, err := m.Rotate(context.Background())
+	if ok {
+		t.Fatal("Rotate reported success on a spent bucket")
+	}
+	if !errors.Is(err, ErrNoFreshBucket) {
+		t.Fatalf("Rotate error = %v, want ErrNoFreshBucket", err)
+	}
+	if m.bucket != "2a09:bac5:5754:2723::" {
+		t.Fatalf("bucket = %q, want the previous bucket retained", m.bucket)
+	}
+	if got := countCalls(calls, "disconnect"); got != 2 {
+		t.Fatalf("disconnect calls = %d, want 2 (one per verify attempt)", got)
+	}
+}
+
+func TestRotateProbeErrorIsNotNoFreshBucket(t *testing.T) {
+	previousIP := "2a09:bac5:5754:2723::3e6:74"
+	probes := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		probes++
+		state := "on"
+		if probes == 1 {
+			state = "off"
+		}
+		io.WriteString(w, "fl=abc\nip="+previousIP+"\nts=1\nwarp="+state+"\n")
+	}))
+	defer srv.Close()
+
+	m := newTestManager(srv.URL)
+	m.cfg.VerifyAttempts = 2
+	m.bucket = "2a09:bac5:5754:2723::"
+
+	ok, err := m.Rotate(context.Background())
+	if ok {
+		t.Fatal("Rotate reported success although no attempt produced a fresh bucket")
+	}
+	if err == nil {
+		t.Fatal("Rotate returned a nil error")
+	}
+	if errors.Is(err, ErrNoFreshBucket) {
+		t.Fatalf("a probe failure mixed with a kept bucket must stay transient, got %v", err)
+	}
+	if errors.Is(err, ErrDisabled) || errors.Is(err, ErrCapped) {
+		t.Fatalf("a probe failure is transient, got permanent %v", err)
 	}
 }
 

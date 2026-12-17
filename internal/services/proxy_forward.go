@@ -619,9 +619,6 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 	pv.RecordRequest()
 	var lastStatus int
 	var lastErrBody []byte
-	// boltGateRoundsUsed counts this request's anonymous gate rounds: a
-	// bolt attempt with a live login pool gets one, then falls to the pool.
-	boltGateRoundsUsed := 0
 	// The egress gate lives in the opencode 429 branch (proxy_opencode_hunt.go).
 
 	// One user send keeps one OpenCode session across every key attempt and
@@ -878,8 +875,9 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 			// repeating until the attempt succeeds or the client disconnects
 			// (the request context is the bound). Two cases keep the old
 			// immediate move: a bolt anonymous attempt with a live login pool
-			// falls through to that pool at once, and a 429 whose body is not
-			// the free-tier limit keeps the cooldown behaviour.
+			// falls through to that pool once rotation is exhausted, and a
+			// 429 whose body is not the free-tier limit keeps the cooldown
+			// behaviour.
 			if pv.Style == "opencode" && r2.StatusCode == http.StatusTooManyRequests {
 				eb := ReadErrorBody(r2.Body)
 				r2.Body.Close()
@@ -892,36 +890,38 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 				// its round, and every send then retries its own real
 				// request — no probe body ever goes upstream. Waiting is
 				// not a transient retry, so the retry counter stays where
-				// it was and the normal backoff budget is untouched. A
-				// bolt anonymous attempt with a live pool gets one gate
-				// round per request, then falls through to that pool.
+				// it was and the normal backoff budget is untouched. There
+				// is no per-request cap on gate rounds: a send that lands a
+				// fresh bucket and still gets the free-limit 429 enters a
+				// new round on that bucket, and Rotate skips every bucket
+				// already marked spent, so the same spent pool is never
+				// re-offered. Only when Rotate finds no fresh bucket at
+				// all (ErrNoFreshBucket / ErrDisabled / ErrCapped) does
+				// the round end exhausted and the pre-gate fallback below
+				// (bolt pool, or the Retry-After wait) take over. Only the
+				// leader marks its send bucket spent: followers and stale
+				// sends never mark a bucket they did not rotate away from.
 				if isFreeLimit {
 					if rotator := p.warpRotatorInstance(); rotator != nil {
-						boltWithPool := key == opencodeAnonKey && pv.Keys.AliveCount() > 0
-						if !boltWithPool || boltGateRoundsUsed == 0 {
+						outcome, rotations, leader := p.egressGate.enter(r.Context(), epochAtSend)
+						if leader {
 							if bucketAtSend != "" {
 								p.markWarpSpent(bucketAtSend)
 							}
-							outcome, rotations, leader := p.egressGate.enter(r.Context(), epochAtSend)
-							if leader {
-								outcome, rotations = p.leadEgressHunt(r.Context())
-							}
-							if outcome == huntCancelled {
-								lastStatus = r2.StatusCode
-								lastErrBody = eb
-
-								return nil, lastStatus, lastErrBody, true
-							}
-							if key == opencodeAnonKey {
-								boltGateRoundsUsed++
-							}
-							if outcome == huntFresh {
-								p.log.Printf("opencode 429 via %s — fresh warp egress %s after %d rotation(s), retrying", pv.Name, p.warpBucket(), rotations)
-								retry--
-								continue
-							}
-							// Exhausted: keep the pre-gate fallbacks below.
+							outcome, rotations = p.leadEgressHunt(r.Context())
 						}
+						if outcome == huntCancelled {
+							lastStatus = r2.StatusCode
+							lastErrBody = eb
+
+							return nil, lastStatus, lastErrBody, true
+						}
+						if outcome == huntFresh {
+							p.log.Printf("opencode 429 via %s — fresh warp egress %s after %d rotation(s), retrying (request_id=%s key=%s bucket=%s epoch=%d)", pv.Name, p.warpBucket(), rotations, requestID(r), maskKey(key), bucketAtSend, epochAtSend)
+							retry--
+							continue
+						}
+						// Exhausted: keep the pre-gate fallbacks below.
 					}
 				}
 				if key == opencodeAnonKey && pv.Keys.AliveCount() > 0 {
