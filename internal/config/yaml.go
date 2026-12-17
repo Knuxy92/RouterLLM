@@ -393,6 +393,11 @@ func validateWarp(cfg *warp.Config) error {
 	if cfg.Settle < 0 {
 		return fmt.Errorf("warp_opencode.settle must not be negative, got %s", cfg.Settle)
 	}
+	// A settle beyond this eats the whole 45s rotation attempt budget before
+	// the verify probe can run, so every rotation would fail transiently.
+	if cfg.Settle > 30*time.Second {
+		return fmt.Errorf("warp_opencode.settle must not exceed 30s, got %s", cfg.Settle)
+	}
 	if cfg.VerifyAttempts < 1 {
 		return fmt.Errorf("warp_opencode.verify_attempts must be at least 1, got %d", cfg.VerifyAttempts)
 	}
