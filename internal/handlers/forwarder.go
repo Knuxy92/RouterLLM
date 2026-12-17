@@ -101,6 +101,11 @@ func (h *Handlers) Messages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
+		if status, ok := services.WriteOpenCodeRejectError(w, err); ok {
+			h.proxy.RecordTelemetry(trace.Event(modelName, reqID, status, err.Error(), 0, ""))
+
+			return
+		}
 		if errors.Is(err, services.ErrModelOverloaded) {
 			util.WriteOverloadedError(w)
 			h.proxy.RecordTelemetry(trace.Event(modelName, reqID, http.StatusServiceUnavailable, err.Error(), 0, ""))

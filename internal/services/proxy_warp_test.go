@@ -1,6 +1,7 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -162,12 +163,28 @@ func opencodeLimitBody() string {
 }
 
 func TestOpencode429RotatesWarpAndRetries(t *testing.T) {
-	attempts := 0
+	var requests, probes atomic.Int64
+	rotator := &fakeWarpRotator{rotate: true}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts++
-		if attempts <= 1 {
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Equal(body, opencode.ProbeBody()) {
+			probes.Add(1)
+			if rotator.RotationCount() == 0 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, opencodeLimitBody())
+
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+
+			return
+		}
+		requests.Add(1)
+		if rotator.RotationCount() == 0 {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, opencodeLimitBody())
+
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -177,7 +194,6 @@ func TestOpencode429RotatesWarpAndRetries(t *testing.T) {
 
 	proxy := NewProxy(opencodeAnonRegistry(upstream, "anonymous"), upstream.Client(),
 		log.New(io.Discard, "", 0), false, false, false, false, nil, "")
-	rotator := &fakeWarpRotator{rotate: true}
 	proxy.SetWarp(rotator)
 
 	resp, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
@@ -191,9 +207,11 @@ func TestOpencode429RotatesWarpAndRetries(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200 after the rotated retry", resp.StatusCode)
 	}
-	// No probe: the gate rotates once and the real request retries.
-	if attempts != 2 {
-		t.Fatalf("upstream attempts = %d, want 2 (429, rotated retry)", attempts)
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("real requests = %d, want 2 (429, rotated retry)", got)
+	}
+	if got := probes.Load(); got != 2 {
+		t.Fatalf("probes = %d, want 2 (quota probe on old bucket, healthy probe on new bucket)", got)
 	}
 	if got := rotator.RotationCount(); got != 1 {
 		t.Fatalf("rotations = %d, want 1", got)
@@ -231,19 +249,19 @@ func TestOpencode429WithoutRotationKeepsOldBehaviour(t *testing.T) {
 	if err := send(); err == nil {
 		t.Fatal("ForwardRaw succeeded although the bucket never changed")
 	}
-	if attempts != 1 {
-		t.Fatalf("upstream attempts = %d, want 1 (real hit only, then the free-limit wait)", attempts)
+	if attempts != 2 {
+		t.Fatalf("upstream attempts = %d, want 2 (real hit plus quota probe, then the free-limit wait)", attempts)
 	}
 	if got := rotator.RotationCount(); got != 1 {
 		t.Fatalf("rotation attempts = %d, want 1", got)
 	}
 	// The exhausted round is not cached either: the next send reaches the
-	// upstream again (one rotation attempt per send).
+	// upstream again (one quota probe and one rotation attempt per send).
 	if err := send(); err == nil {
 		t.Fatal("second ForwardRaw succeeded although the bucket never changed")
 	}
-	if attempts != 2 {
-		t.Fatalf("upstream attempts = %d after two sends, want 2", attempts)
+	if attempts != 4 {
+		t.Fatalf("upstream attempts = %d after two sends, want 4", attempts)
 	}
 	if got := rotator.RotationCount(); got != 2 {
 		t.Fatalf("rotation attempts = %d after two sends, want 2", got)
@@ -251,10 +269,27 @@ func TestOpencode429WithoutRotationKeepsOldBehaviour(t *testing.T) {
 }
 
 func TestOpencode429RotatesUnlimitedFreshBuckets(t *testing.T) {
-	var attempts atomic.Int64
+	var requests, probes atomic.Int64
+	rotator := &fakeWarpRotator{rotate: true}
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if attempts.Add(1) <= 3 {
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Equal(body, opencode.ProbeBody()) {
+			probes.Add(1)
+			switch rotator.Bucket() {
+			case "", "bucket-1", "bucket-2":
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, opencodeLimitBody())
+
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+
+			return
+		}
+		requests.Add(1)
+		if rotator.Bucket() == "" {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, opencodeLimitBody())
 
@@ -267,7 +302,6 @@ func TestOpencode429RotatesUnlimitedFreshBuckets(t *testing.T) {
 
 	proxy := NewProxy(opencodeAnonRegistry(upstream, "anonymous"), upstream.Client(),
 		log.New(io.Discard, "", 0), false, false, false, false, nil, "")
-	rotator := &fakeWarpRotator{rotate: true}
 	proxy.SetWarp(rotator)
 
 	resp, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
@@ -281,27 +315,35 @@ func TestOpencode429RotatesUnlimitedFreshBuckets(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200 after rotating through fresh buckets", resp.StatusCode)
 	}
-	if got := attempts.Load(); got != 4 {
-		t.Fatalf("upstream attempts = %d, want 4 (three free-limit 429s, then success)", got)
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("real requests = %d, want 2 (429, rotated retry)", got)
+	}
+	if got := probes.Load(); got != 4 {
+		t.Fatalf("probes = %d, want 4 (old bucket quota, then one per fresh bucket)", got)
 	}
 	if got := rotator.RotationCount(); got != 3 {
 		t.Fatalf("rotations = %d, want 3 (no per-request gate cap)", got)
 	}
-	// Each leader marked the bucket its send left on; the bucket that
-	// finally succeeded was never marked spent.
+	// Each fresh bucket probed quota was marked spent; the bucket that
+	// finally probed healthy was never marked spent.
 	if !rotator.IsSpent("bucket-1") || !rotator.IsSpent("bucket-2") {
-		t.Fatalf("spent = bucket-1:%v bucket-2:%v, want both marked by their gate leaders", rotator.IsSpent("bucket-1"), rotator.IsSpent("bucket-2"))
+		t.Fatalf("spent = bucket-1:%v bucket-2:%v, want both marked after quota probes", rotator.IsSpent("bucket-1"), rotator.IsSpent("bucket-2"))
 	}
 	if rotator.IsSpent("bucket-3") {
-		t.Fatal("bucket-3 served the successful retry but was marked spent")
+		t.Fatal("bucket-3 served the healthy probe but was marked spent")
 	}
 }
 
 func TestOpencode429NoFreshBucketWaitsInsteadOfSpinning(t *testing.T) {
-	var attempts atomic.Int64
+	var requests, probes atomic.Int64
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Equal(body, opencode.ProbeBody()) {
+			probes.Add(1)
+		} else {
+			requests.Add(1)
+		}
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = io.WriteString(w, opencodeLimitBody())
 	}))
@@ -326,8 +368,11 @@ func TestOpencode429NoFreshBucketWaitsInsteadOfSpinning(t *testing.T) {
 	if err == nil {
 		t.Fatal("ForwardRaw succeeded although no fresh bucket exists")
 	}
-	if got := attempts.Load(); got != 1 {
-		t.Fatalf("upstream attempts = %d, want 1 (real hit only, then the wait)", got)
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("real requests = %d, want 1 (real hit only, then the wait)", got)
+	}
+	if got := probes.Load(); got != 1 {
+		t.Fatalf("probes = %d, want 1 (quota diagnosis before the wait)", got)
 	}
 	if got := rotator.RotationCount(); got != 1 {
 		t.Fatalf("rotation attempts = %d, want 1 (no fresh bucket: stop rotating, wait)", got)
@@ -335,7 +380,8 @@ func TestOpencode429NoFreshBucketWaitsInsteadOfSpinning(t *testing.T) {
 }
 
 func TestOpencodeLoginKey429RotatesUnlimitedFreshBuckets(t *testing.T) {
-	var chatHits atomic.Int64
+	var requests, probes atomic.Int64
+	rotator := &fakeWarpRotator{rotate: true}
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/auth/device/token") {
@@ -346,7 +392,22 @@ func TestOpencodeLoginKey429RotatesUnlimitedFreshBuckets(t *testing.T) {
 		if got := r.Header.Get("Authorization"); got != "Bearer oc_access_token" {
 			t.Errorf("login attempt Authorization = %q, want Bearer oc_access_token", got)
 		}
-		if chatHits.Add(1) <= 2 {
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Equal(body, opencode.ProbeBody()) {
+			probes.Add(1)
+			if rotator.RotationCount() < 2 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, opencodeLimitBody())
+
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+
+			return
+		}
+		requests.Add(1)
+		if rotator.RotationCount() == 0 {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, opencodeLimitBody())
 
@@ -358,7 +419,6 @@ func TestOpencodeLoginKey429RotatesUnlimitedFreshBuckets(t *testing.T) {
 	defer upstream.Close()
 
 	proxy := newOpencodeAnonProxy(t, upstream, opencodeAnonRegistry(upstream, "", "oc_refresh_token"))
-	rotator := &fakeWarpRotator{rotate: true}
 	proxy.SetWarp(rotator)
 
 	resp, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
@@ -375,28 +435,59 @@ func TestOpencodeLoginKey429RotatesUnlimitedFreshBuckets(t *testing.T) {
 	if got := rotator.RotationCount(); got != 2 {
 		t.Fatalf("rotations = %d, want 2 (one per fresh bucket, uncapped)", got)
 	}
-	if got := chatHits.Load(); got != 3 {
-		t.Fatalf("chat hits = %d, want 3 (two free-limit 429s, then success)", got)
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("real requests = %d, want 2 (429, rotated retry)", got)
+	}
+	if got := probes.Load(); got != 3 {
+		t.Fatalf("probes = %d, want 3 (old bucket quota, fresh bucket quota, clean bucket)", got)
 	}
 }
 
 func TestOpencodeGateConcurrent429SingleRotation(t *testing.T) {
-	var attempts atomic.Int64
+	const sends = 20
+	var requests, probes atomic.Int64
 
 	var bodiesMu sync.Mutex
-	var bodies []string
+	var requestBodies, probeBodies []string
 
+	allLanded := make(chan struct{})
+	var allLandedOnce sync.Once
 	blockCh := make(chan struct{})
 	enteredCh := make(chan struct{}, 1)
 	rotator := &fakeWarpRotator{rotate: true, blockCh: blockCh, enteredCh: enteredCh, bucket: "bucket-0"}
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		bodiesMu.Lock()
-		bodies = append(bodies, string(body))
-		bodiesMu.Unlock()
+		if bytes.Equal(body, opencode.ProbeBody()) {
+			probes.Add(1)
+			bodiesMu.Lock()
+			probeBodies = append(probeBodies, string(body))
+			bodiesMu.Unlock()
+			if rotator.Bucket() == "bucket-0" {
+				select {
+				case <-allLanded:
+				case <-time.After(5 * time.Second):
+				}
+				// Let every real 429 client join the in-flight probe before
+				// the quota verdict is published.
+				time.Sleep(50 * time.Millisecond)
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, opencodeLimitBody())
 
-		attempts.Add(1)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+
+			return
+		}
+
+		bodiesMu.Lock()
+		requestBodies = append(requestBodies, string(body))
+		bodiesMu.Unlock()
+		if requests.Add(1) == sends {
+			allLandedOnce.Do(func() { close(allLanded) })
+		}
 		if rotator.RotationCount() == 0 {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, opencodeLimitBody())
@@ -411,8 +502,6 @@ func TestOpencodeGateConcurrent429SingleRotation(t *testing.T) {
 	proxy := NewProxy(opencodeAnonRegistry(upstream, "anonymous"), upstream.Client(),
 		log.New(io.Discard, "", 0), false, false, false, false, nil, "")
 	proxy.SetWarp(rotator)
-
-	const sends = 20
 
 	var wg sync.WaitGroup
 	errs := make([]error, sends)
@@ -436,13 +525,21 @@ func TestOpencodeGateConcurrent429SingleRotation(t *testing.T) {
 	// Hold the rotation open until every send has landed its first (429)
 	// attempt on the spent bucket, then let the single leader finish.
 	deadline := time.Now().Add(5 * time.Second)
-	for attempts.Load() < sends {
+	for requests.Load() < sends {
 		if time.Now().After(deadline) {
+			close(allLanded)
 			close(blockCh)
 			wg.Wait()
-			t.Fatalf("upstream attempts = %d, want >= %d before releasing rotation", attempts.Load(), sends)
+			t.Fatalf("real upstream requests = %d, want >= %d before releasing rotation", requests.Load(), sends)
 		}
 		time.Sleep(2 * time.Millisecond)
+	}
+	select {
+	case <-enteredCh:
+	case <-time.After(5 * time.Second):
+		close(blockCh)
+		wg.Wait()
+		t.Fatal("rotation never started")
 	}
 	close(blockCh)
 	wg.Wait()
@@ -464,16 +561,27 @@ func TestOpencodeGateConcurrent429SingleRotation(t *testing.T) {
 	if rotator.IsSpent("bucket-1") {
 		t.Fatal("bucket-1 served every retry but a follower/stale send marked it spent")
 	}
-	if got := attempts.Load(); got != 2*sends {
-		t.Fatalf("upstream attempts = %d, want %d (one 429 + one retry per send, no probes)", got, 2*sends)
+	if got := requests.Load(); got != 2*sends {
+		t.Fatalf("real requests = %d, want %d (one 429 + one retry per send)", got, 2*sends)
+	}
+	if got := probes.Load(); got != 2 {
+		t.Fatalf("probes = %d, want 2 (one shared old-bucket probe + one post-rotate probe)", got)
 	}
 	bodiesMu.Lock()
 	defer bodiesMu.Unlock()
 
-	if len(bodies) != 2*sends {
-		t.Fatalf("captured bodies = %d, want %d", len(bodies), 2*sends)
+	if len(probeBodies) != 2 {
+		t.Fatalf("probe bodies = %d, want 2", len(probeBodies))
 	}
-	for _, body := range bodies {
+	for _, body := range probeBodies {
+		if !bytes.Equal([]byte(body), opencode.ProbeBody()) {
+			t.Fatalf("probe body does not match the approved fixture verbatim")
+		}
+	}
+	if len(requestBodies) != 2*sends {
+		t.Fatalf("captured real bodies = %d, want %d", len(requestBodies), 2*sends)
+	}
+	for _, body := range requestBodies {
 		if !strings.Contains(body, "\"hi\"") {
 			t.Fatalf("upstream body %q does not carry the caller's real request", body)
 		}
@@ -544,10 +652,26 @@ func TestEgressGateLeaderFollowerAndCancelledLeader(t *testing.T) {
 }
 
 func TestOpencodeGateRotateFailsTwiceThenSucceeds(t *testing.T) {
-	var attempts atomic.Int64
+	var requests, probes atomic.Int64
+	rotator := &fakeWarpRotator{rotate: true, failTimes: 2, transientErr: errors.New("warp: transient rotation failure")}
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if attempts.Add(1) <= 1 {
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Equal(body, opencode.ProbeBody()) {
+			probes.Add(1)
+			if rotator.Bucket() == "" {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, opencodeLimitBody())
+
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+
+			return
+		}
+		requests.Add(1)
+		if rotator.Bucket() == "" {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, opencodeLimitBody())
 
@@ -560,7 +684,6 @@ func TestOpencodeGateRotateFailsTwiceThenSucceeds(t *testing.T) {
 
 	proxy := NewProxy(opencodeAnonRegistry(upstream, "anonymous"), upstream.Client(),
 		log.New(io.Discard, "", 0), false, false, false, false, nil, "")
-	rotator := &fakeWarpRotator{rotate: true, failTimes: 2, transientErr: errors.New("warp: transient rotation failure")}
 	proxy.SetWarp(rotator)
 	proxy.egressRetryDelay = 5 * time.Millisecond
 
@@ -578,8 +701,11 @@ func TestOpencodeGateRotateFailsTwiceThenSucceeds(t *testing.T) {
 	if got := rotator.RotationCount(); got != 3 {
 		t.Fatalf("rotation attempts = %d, want 3 (two transient failures, then success)", got)
 	}
-	if got := attempts.Load(); got != 2 {
-		t.Fatalf("upstream attempts = %d, want 2 (429, rotated retry)", got)
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("real requests = %d, want 2 (429, rotated retry)", got)
+	}
+	if got := probes.Load(); got != 2 {
+		t.Fatalf("probes = %d, want 2 (quota probe, healthy post-rotate probe)", got)
 	}
 }
 
@@ -616,7 +742,7 @@ func TestOpencodeNonFreeLimit429SkipsGate(t *testing.T) {
 }
 
 func TestOpencodeBoltFallsBackToPoolWhenFreshPoolExhausted(t *testing.T) {
-	var anonHits atomic.Int64
+	var anonHits, probeHits atomic.Int64
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/auth/device/token") {
@@ -624,8 +750,14 @@ func TestOpencodeBoltFallsBackToPoolWhenFreshPoolExhausted(t *testing.T) {
 
 			return
 		}
+		body, _ := io.ReadAll(r.Body)
+		isProbe := bytes.Equal(body, opencode.ProbeBody())
 		if r.Header.Get("Authorization") == "Bearer "+opencodeAnonKey {
-			anonHits.Add(1)
+			if isProbe {
+				probeHits.Add(1)
+			} else {
+				anonHits.Add(1)
+			}
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, opencodeLimitBody())
 
@@ -641,8 +773,9 @@ func TestOpencodeBoltFallsBackToPoolWhenFreshPoolExhausted(t *testing.T) {
 
 	proxy := newOpencodeAnonProxy(t, upstream, opencodeAnonRegistry(upstream, "bolt", "oc_refresh_token"))
 	// Two fresh buckets are offered and both still answer the free-limit
-	// 429; the third Rotate reports the pool exhausted, which is the only
-	// point where bolt falls through to the login pool.
+	// 429 to the post-rotate probe; the third Rotate reports the pool
+	// exhausted, which is the only point where bolt falls through to the
+	// login pool.
 	rotator := &fakeWarpRotator{rotate: true, maxRotations: 2}
 	proxy.SetWarp(rotator)
 
@@ -660,16 +793,27 @@ func TestOpencodeBoltFallsBackToPoolWhenFreshPoolExhausted(t *testing.T) {
 	if got := rotator.RotationCount(); got != 3 {
 		t.Fatalf("rotations = %d, want 3 (two fresh buckets, then the exhausted call)", got)
 	}
-	if got := anonHits.Load(); got != 3 {
-		t.Fatalf("anonymous hits = %d, want 3 (first + two post-gate retries, then pool)", got)
+	if got := anonHits.Load(); got != 1 {
+		t.Fatalf("anonymous real hits = %d, want 1 (no real retry before the pool fallback)", got)
+	}
+	if got := probeHits.Load(); got != 3 {
+		t.Fatalf("anonymous probe hits = %d, want 3 (old bucket + two fresh quota probes)", got)
 	}
 }
 
 func TestOpencodeGateRecyclesAllOrigins(t *testing.T) {
-	var attempts atomic.Int64
+	rotator := &fakeWarpRotator{rotate: true}
 
 	upOne := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if attempts.Add(1) <= 1 {
+		body, _ := io.ReadAll(r.Body)
+		isProbe := bytes.Equal(body, opencode.ProbeBody())
+		if rotator.Bucket() == "" {
+			if isProbe {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, opencodeLimitBody())
+
+				return
+			}
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, opencodeLimitBody())
 
@@ -695,7 +839,7 @@ func TestOpencodeGateRecyclesAllOrigins(t *testing.T) {
 	}, time.Minute)
 
 	proxy := NewProxy(registry, upOne.Client(), log.New(io.Discard, "", 0), false, false, false, false, nil, "")
-	proxy.SetWarp(&fakeWarpRotator{rotate: true})
+	proxy.SetWarp(rotator)
 	recycler := &fakeRelayRecycler{}
 	proxy.SetRelayRecycler(recycler)
 

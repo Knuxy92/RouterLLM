@@ -86,7 +86,7 @@ func (p *Proxy) RunTest(ctx context.Context, req TestRequest) *TestResult {
 		return result
 	}
 
-	resp, status, errBody, served := p.tryKeys(pv, upstreamCall{
+	resp, status, errBody, served, _ := p.tryKeys(pv, upstreamCall{
 		method:      http.MethodPost,
 		path:        reqPath,
 		body:        reqBody,

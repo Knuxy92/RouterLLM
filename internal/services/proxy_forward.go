@@ -146,13 +146,19 @@ func (p *Proxy) ForwardRaw(path string, r *http.Request, body map[string]any) (*
 			continue
 		}
 
-		resp, status, errBody, served := p.tryKeys(pv, upstreamCall{
+		resp, status, errBody, served, rejectCause := p.tryKeys(pv, upstreamCall{
 			method:      http.MethodPost,
 			path:        reqPath,
 			body:        reqBody,
 			contentType: "application/json",
 			sessionID:   sessionID,
 		}, r)
+		if rejectCause != "" {
+			if lastResp != nil {
+				lastResp.Body.Close()
+			}
+			return nil, nil, nil, &openCodeRejectError{cause: rejectCause}
+		}
 		if served {
 			if lastResp != nil {
 				lastResp.Body.Close()
@@ -460,7 +466,11 @@ func (p *Proxy) forward(path string, w http.ResponseWriter, r *http.Request, for
 	}
 
 	if err != nil {
-		if errors.Is(err, errModelNotFound) {
+		var rejectErr *openCodeRejectError
+		if errors.As(err, &rejectErr) {
+			writeOpenCodeRejectError(w, rejectErr.cause)
+			p.recordTelemetry(trace.Event(modelName, reqID, openCodeRejectHTTPStatus(rejectErr.cause), err.Error(), 0, trace.LastBody()))
+		} else if errors.Is(err, errModelNotFound) {
 			util.WriteError(w, http.StatusNotFound, "model_not_found", err.Error())
 			p.recordTelemetry(trace.Event(modelName, reqID, http.StatusNotFound, err.Error(), 0, ""))
 		} else if errors.Is(err, errRequestCancelled) {
@@ -592,9 +602,10 @@ func (p *Proxy) injectStreamUsage(routeBody map[string]any, path string) {
 	routeBody["stream_options"] = map[string]any{"include_usage": true}
 }
 
-func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Request) (*http.Response, int, []byte, bool) {
+func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Request) (*http.Response, int, []byte, bool, openCodeRejectCause) {
 	if pv.AuthMode == "none" {
-		return p.tryKeyless(pv, call, r)
+		resp, status, body, served := p.tryKeyless(pv, call, r)
+		return resp, status, body, served, ""
 	}
 
 	maxAttempts := pv.Keys.AliveCount()
@@ -606,7 +617,7 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 		maxAttempts++
 	}
 	if maxAttempts == 0 {
-		return nil, 0, nil, false
+		return nil, 0, nil, false, ""
 	}
 
 	// Kilo keeps its own retry contract; other styles use the shared knob.
@@ -619,7 +630,6 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 	pv.RecordRequest()
 	var lastStatus int
 	var lastErrBody []byte
-	// The egress gate lives in the opencode 429 branch (proxy_opencode_hunt.go).
 
 	// One user send keeps one OpenCode session across every key attempt and
 	// retry — the native CLI never rotates the session mid-conversation.
@@ -665,6 +675,7 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 				req.Header.Set("Content-Type", call.contentType)
 			}
 
+			var opencodeAuthHeader, opencodeOrgID string
 			if pv.Style == "cline" {
 				token, err := p.clineAccessToken(r.Context(), pv.BaseURL, key, forceRefresh)
 				if err != nil {
@@ -707,6 +718,8 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 					// identity headers only — no Console exchange happens.
 					opencode.SetHeadersIdentity(req.Header, opencodeSessionID, "", clientIdentity)
 					req.Header.Set("Authorization", "Bearer "+opencodeAnonKey)
+					opencodeAuthHeader = "Bearer " + opencodeAnonKey
+					opencodeOrgID = ""
 				} else {
 					// The key pool carries account refresh tokens, never the api_key
 					// from YAML. Exchange for a short-lived Console access token here;
@@ -722,6 +735,8 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 					}
 					opencode.SetHeadersIdentity(req.Header, opencodeSessionID, orgID, clientIdentity)
 					req.Header.Set("Authorization", "Bearer "+token)
+					opencodeAuthHeader = "Bearer " + token
+					opencodeOrgID = orgID
 				}
 			} else if pv.Style == "kilo" {
 				applyAuthHeaders(req.Header, key, pv.AuthMode)
@@ -771,12 +786,12 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 					if isKilo {
 						// Transport failure: no response headers to consult.
 						if p.sleepFor(r.Context(), kiloRetryDelay(nil, retry+1)) {
-							return nil, lastStatus, lastErrBody, true
+							return nil, lastStatus, lastErrBody, true, ""
 						}
 						continue
 					}
 					if p.backoff(r.Context(), retry) {
-						return nil, lastStatus, lastErrBody, true
+						return nil, lastStatus, lastErrBody, true, ""
 					}
 					continue
 				}
@@ -812,7 +827,7 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 					_ = r2.Body.Close()
 					if retry < maxRetries-1 {
 						if p.sleepFor(r.Context(), kiloRetryDelay(r2.Header, retry+1)) {
-							return nil, lastStatus, lastErrBody, true
+							return nil, lastStatus, lastErrBody, true, ""
 						}
 						continue
 					}
@@ -868,60 +883,37 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 			}
 
 			// The OpenCode gateway answers both real free-tier exhaustion and
-			// its soft shape rejection with the same 429 FreeUsageLimitError,
-			// carrying a Retry-After on the order of an hour. A spent bucket
-			// refills with time, so instead of failing the request the proxy
-			// waits the advertised window and retries the same credential,
-			// repeating until the attempt succeeds or the client disconnects
-			// (the request context is the bound). Two cases keep the old
-			// immediate move: a bolt anonymous attempt with a live login pool
-			// falls through to that pool once rotation is exhausted, and a
-			// 429 whose body is not the free-tier limit keeps the cooldown
-			// behaviour.
+			// its soft shape rejection with the same 429 FreeUsageLimitError.
+			// Diagnose the cause with a probe before touching rotation, the
+			// Retry-After wait, or the bolt pool fallback: only a
+			// quota-exhausted probe may proceed to warp-first rotation or the
+			// legacy policy below; every other cause fails closed. A 429
+			// without the free-limit marker never enters diagnosis and keeps
+			// the existing anon-break / login-cooldown behaviour.
 			if pv.Style == "opencode" && r2.StatusCode == http.StatusTooManyRequests {
 				eb := ReadErrorBody(r2.Body)
 				r2.Body.Close()
-				isFreeLimit := bytes.Contains(eb, []byte("FreeUsageLimitError"))
-				// A spent free-tier bucket is per egress network, not per
-				// account: reconnecting WARP moves the whole leg onto a fresh
-				// bucket, so the same key can retry immediately. The egress
-				// gate single-flights that rotation across sends: the send
-				// that left on the spent bucket leads, the rest wait for
-				// its round, and every send then retries its own real
-				// request — no probe body ever goes upstream. Waiting is
-				// not a transient retry, so the retry counter stays where
-				// it was and the normal backoff budget is untouched. There
-				// is no per-request cap on gate rounds: a send that lands a
-				// fresh bucket and still gets the free-limit 429 enters a
-				// new round on that bucket, and Rotate skips every bucket
-				// already marked spent, so the same spent pool is never
-				// re-offered. Only when Rotate finds no fresh bucket at
-				// all (ErrNoFreshBucket / ErrDisabled / ErrCapped) does
-				// the round end exhausted and the pre-gate fallback below
-				// (bolt pool, or the Retry-After wait) take over. Only the
-				// leader marks its send bucket spent: followers and stale
-				// sends never mark a bucket they did not rotate away from.
+				isFreeLimit := bytes.Contains(eb, []byte(openCodeFreeLimitMarker))
 				if isFreeLimit {
-					if rotator := p.warpRotatorInstance(); rotator != nil {
-						outcome, rotations, leader := p.egressGate.enter(r.Context(), epochAtSend)
-						if leader {
-							if bucketAtSend != "" {
-								p.markWarpSpent(bucketAtSend)
-							}
-							outcome, rotations = p.leadEgressHunt(r.Context())
-						}
-						if outcome == huntCancelled {
-							lastStatus = r2.StatusCode
-							lastErrBody = eb
+					credFP := openCodeCredFingerprint(opencodeAuthHeader)
+					action, cause := p.handleOpenCodeFreeLimit(r.Context(), pv, opencodeAuthHeader, opencodeOrgID, credFP, key, epochAtSend, bucketAtSend, requestID(r), call.body)
+					switch action {
+					case openCodeFreeLimitFailClosed:
+						lastStatus = r2.StatusCode
+						lastErrBody = eb
 
-							return nil, lastStatus, lastErrBody, true
-						}
-						if outcome == huntFresh {
-							p.log.Printf("opencode 429 via %s — fresh warp egress %s after %d rotation(s), retrying (request_id=%s key=%s bucket=%s epoch=%d)", pv.Name, p.warpBucket(), rotations, requestID(r), maskKey(key), bucketAtSend, epochAtSend)
-							retry--
-							continue
-						}
-						// Exhausted: keep the pre-gate fallbacks below.
+						return nil, lastStatus, lastErrBody, false, cause
+					case openCodeFreeLimitCancelled:
+						lastStatus = r2.StatusCode
+						lastErrBody = eb
+
+						return nil, lastStatus, lastErrBody, true, ""
+					case openCodeFreeLimitReplay:
+						retry--
+						continue
+					case openCodeFreeLimitPolicy:
+						// Warp unavailable or exhausted: fall through to the
+						// exact legacy policy below.
 					}
 				}
 				if key == opencodeAnonKey && pv.Keys.AliveCount() > 0 {
@@ -943,7 +935,7 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 					lastErrBody = eb
 					p.log.Printf("opencode free-limit via %s — waiting %v before retrying the same credential", pv.Name, wait)
 					if p.sleepFor(r.Context(), wait) {
-						return nil, lastStatus, lastErrBody, true
+						return nil, lastStatus, lastErrBody, true, ""
 					}
 					retry--
 					continue
@@ -977,12 +969,12 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 					if isKilo {
 						// Header stays readable after the body is closed.
 						if p.sleepFor(r.Context(), kiloRetryDelay(r2.Header, retry+1)) {
-							return nil, lastStatus, lastErrBody, true
+							return nil, lastStatus, lastErrBody, true, ""
 						}
 						continue
 					}
 					if p.backoff(r.Context(), retry) {
-						return nil, lastStatus, lastErrBody, true
+						return nil, lastStatus, lastErrBody, true, ""
 					}
 					continue
 				}
@@ -993,13 +985,13 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 				pv.RecordError()
 			}
 
-			return r2, 0, nil, false
+			return r2, 0, nil, false, ""
 		}
 	}
 
 	pv.RecordError()
 
-	return nil, lastStatus, lastErrBody, false
+	return nil, lastStatus, lastErrBody, false, ""
 }
 
 // tryKeyless sends one upstream attempt with no credential attached. Keyless

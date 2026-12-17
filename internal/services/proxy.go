@@ -95,6 +95,26 @@ type Proxy struct {
 	egressRetryDelay time.Duration
 }
 
+type openCodeProbeStatus int
+
+const (
+	openCodeProbeDone openCodeProbeStatus = iota
+	openCodeProbeStale
+	openCodeProbeCancelled
+)
+
+type openCodeProbeKey struct {
+	epoch uint64
+	cred  string
+}
+
+type openCodeProbeFlight struct {
+	done   chan struct{}
+	result openCodeProbeResult
+	cause  openCodeRejectCause
+	stale  bool
+}
+
 // egressGate is the Waiting_Rotate gate shared by every opencode send on
 // this Proxy: exactly one leader rotates the egress while followers that
 // sent on the same (now spent) epoch wait for the round to finish and then
@@ -108,6 +128,10 @@ type egressGate struct {
 	done          chan struct{}
 	lastOutcome   huntOutcome
 	lastRotations int
+	lastCause     openCodeRejectCause
+	probes        map[openCodeProbeKey]*openCodeProbeFlight
+	verifiedEpoch uint64
+	verifiedCred  string
 }
 
 func (g *egressGate) ensureDoneLocked() {
@@ -159,20 +183,155 @@ func (g *egressGate) enter(ctx context.Context, sentEpoch uint64) (outcome huntO
 	}
 }
 
+// enterRound is the probed-gate variant of enter: a stale epoch returns the
+// finished round's outcome and cause verbatim (a cancelled round stays
+// cancelled), and followers wait for the round or their context to end.
+func (g *egressGate) enterRound(ctx context.Context, sentEpoch uint64) (outcome huntOutcome, rotations int, cause openCodeRejectCause, leader bool) {
+	for {
+		g.mu.Lock()
+		g.ensureDoneLocked()
+		if g.epoch != sentEpoch {
+			o, r, c := g.lastOutcome, g.lastRotations, g.lastCause
+			g.mu.Unlock()
+
+			return o, r, c, false
+		}
+		if !g.waitingRotate {
+			g.waitingRotate = true
+			g.mu.Unlock()
+
+			return huntFresh, 0, "", true
+		}
+		ch := g.done
+		g.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return huntCancelled, 0, "", false
+		case <-ch:
+		}
+	}
+}
+
+// probeSingleflight shares one probe flight per (epoch, credential). A flight
+// is removed as soon as it finishes so a later 429 always probes afresh; there
+// is no long-lived healthy cache. A flight whose epoch moved or whose round
+// started rotating while the probe ran is discarded as stale.
+func (g *egressGate) probeSingleflight(ctx context.Context, epoch uint64, credFP string, fn func() openCodeProbeResult) (openCodeProbeResult, openCodeRejectCause, openCodeProbeStatus) {
+	key := openCodeProbeKey{epoch: epoch, cred: credFP}
+	g.mu.Lock()
+	if g.epoch != epoch || g.waitingRotate {
+		g.mu.Unlock()
+
+		return openCodeProbeResult{}, "", openCodeProbeStale
+	}
+	if g.probes == nil {
+		g.probes = make(map[openCodeProbeKey]*openCodeProbeFlight)
+	}
+	if flight, ok := g.probes[key]; ok {
+		g.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return openCodeProbeResult{}, "", openCodeProbeCancelled
+		case <-flight.done:
+		}
+		g.mu.Lock()
+		if ctx.Err() != nil {
+			g.mu.Unlock()
+
+			return openCodeProbeResult{}, "", openCodeProbeCancelled
+		}
+		if g.epoch != epoch || g.waitingRotate || flight.stale {
+			g.mu.Unlock()
+
+			return openCodeProbeResult{}, "", openCodeProbeStale
+		}
+		res, cause := flight.result, flight.cause
+		g.mu.Unlock()
+
+		return res, cause, openCodeProbeDone
+	}
+	flight := &openCodeProbeFlight{done: make(chan struct{})}
+	g.probes[key] = flight
+	g.mu.Unlock()
+
+	res := fn()
+	cause := classifyOpenCodeProbe(res)
+
+	g.mu.Lock()
+	stale := g.epoch != epoch || g.waitingRotate
+	flight.result = res
+	flight.cause = cause
+	flight.stale = stale
+	if curr, ok := g.probes[key]; ok && curr == flight {
+		delete(g.probes, key)
+	}
+	g.mu.Unlock()
+	close(flight.done)
+
+	if stale {
+		return res, cause, openCodeProbeStale
+	}
+
+	return res, cause, openCodeProbeDone
+}
+
+// waitRotation blocks while a rotation round is in progress, returning false
+// if the caller's context ends first.
+func (g *egressGate) waitRotation(ctx context.Context) bool {
+	for {
+		g.mu.Lock()
+		if !g.waitingRotate {
+			g.mu.Unlock()
+
+			return true
+		}
+		g.ensureDoneLocked()
+		ch := g.done
+		g.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ch:
+		}
+	}
+}
+
+func (g *egressGate) verifiedFor(epoch uint64, credFP string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	return g.verifiedEpoch == epoch && g.verifiedCred == credFP
+}
+
 // finishLeader closes out a rotation round: it records the outcome, bumps
 // the epoch so late 429s from the spent bucket read as stale, installs the
 // channel the next round's followers will wait on, and wakes this round's
 // followers. The leader runs it from a defer so no outcome — success,
 // permanent failure, cancellation, even a panic — can leave the gate shut.
 func (g *egressGate) finishLeader(outcome huntOutcome, rotations int) {
+	g.finishLeaderRound(outcome, rotations, "", "")
+}
+
+func (g *egressGate) finishLeaderRound(outcome huntOutcome, rotations int, cause openCodeRejectCause, verifiedCred string) {
 	g.mu.Lock()
 	g.ensureDoneLocked()
 	old := g.done
 	g.done = make(chan struct{})
 	g.epoch++
+	newEpoch := g.epoch
 	g.lastOutcome = outcome
 	g.lastRotations = rotations
+	g.lastCause = cause
 	g.waitingRotate = false
+	if outcome == huntFresh {
+		g.verifiedEpoch = newEpoch
+		g.verifiedCred = verifiedCred
+	} else {
+		g.verifiedEpoch = 0
+		g.verifiedCred = ""
+	}
 	g.mu.Unlock()
 
 	close(old)

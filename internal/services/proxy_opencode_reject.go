@@ -3,6 +3,7 @@ package services
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"reflect"
 	"strings"
@@ -26,6 +27,31 @@ const (
 )
 
 const openCodeFreeLimitMarker = "FreeUsageLimitError"
+
+// openCodeRejectError carries a diagnosed rejection cause out of ForwardRaw
+// without exposing the internal cause in its error text.
+type openCodeRejectError struct {
+	cause openCodeRejectCause
+}
+
+func (e *openCodeRejectError) Error() string {
+	return "request rejected"
+}
+
+// openCodeRejectHTTPStatus maps an internal cause to the client-facing HTTP
+// status. The body is written by writeOpenCodeRejectError.
+func openCodeRejectHTTPStatus(cause openCodeRejectCause) int {
+	switch cause {
+	case rejectRequest:
+		return http.StatusBadRequest
+	case rejectQuotaExhausted, rejectRateLimited:
+		return http.StatusTooManyRequests
+	case rejectAuth, rejectUpstream:
+		return http.StatusBadGateway
+	default:
+		return http.StatusServiceUnavailable
+	}
+}
 
 // openCodeProbeResult is the pure observation of a probe request. Transport
 // and read failures are carried in Err; StatusCode and Body are only
@@ -102,6 +128,19 @@ func classifyOpenCodeSuccessBody(body []byte) openCodeRejectCause {
 // writeOpenCodeRejectError writes the sanitized client-facing error for a
 // rejection cause. The client body never carries provider, egress, quota, or
 // credential details; those stay in server logs.
+// WriteOpenCodeRejectError maps an internal OpenCode rejection error onto the
+// sanitized client response, returning the HTTP status and true when matched.
+func WriteOpenCodeRejectError(w http.ResponseWriter, err error) (int, bool) {
+	var reject *openCodeRejectError
+	if !errors.As(err, &reject) {
+		return 0, false
+	}
+
+	writeOpenCodeRejectError(w, reject.cause)
+
+	return openCodeRejectHTTPStatus(reject.cause), true
+}
+
 func writeOpenCodeRejectError(w http.ResponseWriter, cause openCodeRejectCause) {
 	switch cause {
 	case rejectRequest:

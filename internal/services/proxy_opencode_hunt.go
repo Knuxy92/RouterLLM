@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"routerllm/internal/provider"
 	"routerllm/internal/warp"
 )
 
@@ -22,16 +23,19 @@ const (
 	// huntCancelled means the client context ended while waiting or
 	// rotating.
 	huntCancelled
+	// huntRejected means the post-rotate probe failed closed (anything other
+	// than a healthy bucket or quota exhaustion).
+	huntRejected
 )
 
-// leadEgressHunt is the egress gate leader loop: rotate the shared WARP
-// tunnel until a fresh bucket is verified, recycle every opencode relay
-// origin onto it, and finish the round. There is no probe request to the
-// gateway — after the gate opens each caller retries its own real request,
-// which is what proves the new bucket usable. Transient rotation failures
-// retry after egressRetryDelay until the context ends; permanent failures
-// (warp.ErrDisabled / warp.ErrCapped / warp.ErrNoFreshBucket) finish the
-// round exhausted at once.
+// leadEgressHunt is the legacy unprobed leader loop kept for the
+// singleflight gate tests: production rejects go through
+// leadEgressHuntProbed, which validates the rotated bucket with a probe
+// before releasing callers. It rotates the shared WARP tunnel until a fresh
+// bucket is verified and recycles every opencode relay origin onto it.
+// Transient rotation failures retry after egressRetryDelay until the context
+// ends; permanent failures (warp.ErrDisabled / warp.ErrCapped /
+// warp.ErrNoFreshBucket) finish the round exhausted at once.
 // The deferred finishLeader releases the gate on every path out, panic
 // included, so followers can never wait on a leader that is gone.
 func (p *Proxy) leadEgressHunt(ctx context.Context) (outcome huntOutcome, rotations int) {
@@ -72,6 +76,92 @@ func (p *Proxy) leadEgressHunt(ctx context.Context) (outcome huntOutcome, rotati
 			outcome = huntCancelled
 
 			return outcome, rotations
+		}
+	}
+}
+
+// leadEgressHuntProbed is the probed rotation loop: after each successful
+// rotation and relay recycle it probes the new bucket with the leader's own
+// credential. A clean probe releases the round as fresh; a quota probe marks
+// the new bucket spent and rotates again; any other probe result ends the
+// round rejected so callers fail closed. Permanent rotation failures end the
+// round exhausted and transient ones retry after egressRetryDelay.
+func (p *Proxy) leadEgressHuntProbed(ctx context.Context, pv *provider.Provider, authHeader, orgID, credFP string) (outcome huntOutcome, rotations int, cause openCodeRejectCause) {
+	outcome = huntExhausted
+	verifiedCred := ""
+	defer func() { p.egressGate.finishLeaderRound(outcome, rotations, cause, verifiedCred) }()
+
+	var lastLog time.Time
+	for {
+		if ctx.Err() != nil {
+			outcome = huntCancelled
+			cause = ""
+
+			return outcome, rotations, cause
+		}
+		rotated, err := p.rotateWarp(ctx)
+		if rotated {
+			rotations++
+			p.recycleAllOpencodeOrigins(ctx)
+			if ctx.Err() != nil {
+				outcome = huntCancelled
+				cause = ""
+
+				return outcome, rotations, cause
+			}
+			res := p.probeOpenCode(ctx, pv, authHeader, orgID)
+			if ctx.Err() != nil {
+				outcome = huntCancelled
+				cause = ""
+
+				return outcome, rotations, cause
+			}
+			c := classifyOpenCodeProbe(res)
+			switch c {
+			case rejectRequest:
+				outcome = huntFresh
+				cause = ""
+				verifiedCred = credFP
+				p.log.Printf("opencode egress gate: rotated bucket %s healthy after %d rotation(s)", p.warpBucket(), rotations)
+
+				return outcome, rotations, cause
+			case rejectQuotaExhausted:
+				if bucket := p.warpBucket(); bucket != "" {
+					p.markWarpSpent(bucket)
+				}
+				p.log.Printf("opencode egress gate: rotated bucket %s still quota-limited, rotating again", p.warpBucket())
+				cause = c
+				continue
+			default:
+				outcome = huntRejected
+				cause = c
+				p.log.Printf("opencode egress gate: rotated bucket %s probe failed closed (%s)", p.warpBucket(), c)
+
+				return outcome, rotations, cause
+			}
+		}
+		if errors.Is(err, warp.ErrDisabled) || errors.Is(err, warp.ErrCapped) || errors.Is(err, warp.ErrNoFreshBucket) {
+			p.log.Printf("opencode egress gate: warp rotation unavailable (%v), giving up this round", err)
+			outcome = huntExhausted
+			cause = ""
+
+			return outcome, rotations, cause
+		}
+		if ctx.Err() != nil {
+			outcome = huntCancelled
+			cause = ""
+
+			return outcome, rotations, cause
+		}
+		if now := time.Now(); lastLog.IsZero() || now.Sub(lastLog) >= 5*time.Second {
+			p.log.Printf("opencode egress gate: warp rotation failed (%v), retrying in %v", err, p.effectiveEgressRetryDelay())
+			lastLog = now
+		}
+		if p.sleepFor(ctx, p.effectiveEgressRetryDelay()) {
+			outcome = huntCancelled
+			cause = ""
+
+			return outcome, rotations, cause
 		}
 	}
 }

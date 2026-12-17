@@ -1,6 +1,7 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -130,9 +131,17 @@ func TestForwardOpencodeAnonymousSendsPublicKey(t *testing.T) {
 
 func TestForwardOpencodeBoltFallsBackToLogin(t *testing.T) {
 	anonHits := 0
+	probeHits := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/auth/device/token") {
 			opencodeTokenExchange(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Equal(body, opencode.ProbeBody()) {
+			probeHits++
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode"}}`)
 			return
 		}
 		if r.Header.Get("Authorization") == "Bearer "+opencodeAnonKey {
@@ -164,6 +173,9 @@ func TestForwardOpencodeBoltFallsBackToLogin(t *testing.T) {
 	if anonHits != 1 {
 		t.Fatalf("anonymous hits = %d, want 1", anonHits)
 	}
+	if probeHits != 1 {
+		t.Fatalf("probe hits = %d, want 1 (quota probe before bolt fallback)", probeHits)
+	}
 	// Second request: there is no local gate, so anonymous is tried again
 	// (and refused again) before the login pool serves. The gateway, not a
 	// cached verdict, decides every attempt.
@@ -181,13 +193,24 @@ func TestForwardOpencodeBoltFallsBackToLogin(t *testing.T) {
 	if anonHits != 2 {
 		t.Fatalf("anonymous hits = %d after two sends, want 2 (one fresh attempt per request)", anonHits)
 	}
+	if probeHits != 2 {
+		t.Fatalf("probe hits = %d after two sends, want 2 (one quota diagnosis per request)", probeHits)
+	}
 }
 
 func TestForwardOpencodeAnonymousOnlySurfaces429(t *testing.T) {
 	anonHits := 0
+	probeHits := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/auth/device/token") {
 			t.Errorf("anonymous-only mode must never hit the Console token exchange")
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Equal(body, opencode.ProbeBody()) {
+			probeHits++
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached"}}`)
 			return
 		}
 		anonHits++
@@ -199,7 +222,7 @@ func TestForwardOpencodeAnonymousOnlySurfaces429(t *testing.T) {
 	proxy := NewProxy(opencodeAnonRegistry(upstream, "anonymous"), upstream.Client(),
 		log.New(io.Discard, "", 0), false, false, false, false, nil, "")
 	// The free-limit wait blocks until the context ends, so each send gets a
-	// short deadline: one upstream hit, then the wait aborts.
+	// short deadline: one real hit plus its quota probe, then the wait aborts.
 	send := func() error {
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(""))
 		ctx, cancel := context.WithTimeout(req.Context(), 200*time.Millisecond)
@@ -217,6 +240,9 @@ func TestForwardOpencodeAnonymousOnlySurfaces429(t *testing.T) {
 	if anonHits != 1 {
 		t.Fatalf("anonymous hits = %d, want 1", anonHits)
 	}
+	if probeHits != 1 {
+		t.Fatalf("probe hits = %d, want 1", probeHits)
+	}
 
 	// No local gate caches the refusal: the next send reaches the upstream
 	// again instead of failing locally without a network attempt.
@@ -226,13 +252,24 @@ func TestForwardOpencodeAnonymousOnlySurfaces429(t *testing.T) {
 	if anonHits != 2 {
 		t.Fatalf("anonymous hits = %d after two sends, want 2", anonHits)
 	}
+	if probeHits != 2 {
+		t.Fatalf("probe hits = %d after two sends, want 2", probeHits)
+	}
 }
 
 func TestForwardOpencodeFreeLimitWaitsAndRetriesAnon(t *testing.T) {
 	hits := 0
+	probeHits := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/auth/device/token") {
 			t.Errorf("anonymous mode must never hit the Console token exchange")
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Equal(body, opencode.ProbeBody()) {
+			probeHits++
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached"}}`)
 			return
 		}
 		hits++
@@ -264,6 +301,9 @@ func TestForwardOpencodeFreeLimitWaitsAndRetriesAnon(t *testing.T) {
 	if hits != 2 {
 		t.Fatalf("upstream hits = %d, want 2 (429, wait Retry-After, retry)", hits)
 	}
+	if probeHits != 1 {
+		t.Fatalf("probe hits = %d, want 1 (quota diagnosis before the wait)", probeHits)
+	}
 	if elapsed := time.Since(start); elapsed < 800*time.Millisecond {
 		t.Fatalf("retry returned after %v, want >= ~1s (the advertised Retry-After)", elapsed)
 	}
@@ -271,9 +311,17 @@ func TestForwardOpencodeFreeLimitWaitsAndRetriesAnon(t *testing.T) {
 
 func TestForwardOpencodeFreeLimitWaitsAndRetriesLogin(t *testing.T) {
 	hits := 0
+	probeHits := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		opencodeTokenExchange(w, r)
 		if strings.HasPrefix(r.URL.Path, "/auth/device/token") {
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if bytes.Equal(body, opencode.ProbeBody()) {
+			probeHits++
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, opencodeLimitBody())
 			return
 		}
 		hits++
@@ -306,6 +354,9 @@ func TestForwardOpencodeFreeLimitWaitsAndRetriesLogin(t *testing.T) {
 	}
 	if hits != 2 {
 		t.Fatalf("upstream hits = %d, want 2 (429, wait Retry-After, retry same key)", hits)
+	}
+	if probeHits != 1 {
+		t.Fatalf("probe hits = %d, want 1 (quota diagnosis before the wait)", probeHits)
 	}
 	if elapsed := time.Since(start); elapsed < 800*time.Millisecond {
 		t.Fatalf("retry returned after %v, want >= ~1s (the advertised Retry-After)", elapsed)
