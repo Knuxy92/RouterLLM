@@ -90,8 +90,15 @@ func TestRotateReturnsFalseWhenSameBucketRepeats(t *testing.T) {
 		return nil, nil
 	}
 
-	if m.Rotate(context.Background()) {
+	ok, err := m.Rotate(context.Background())
+	if ok {
 		t.Fatal("Rotate reported success while the bucket never changed")
+	}
+	if err == nil {
+		t.Fatal("Rotate returned a nil error after the bucket repeated")
+	}
+	if errors.Is(err, ErrDisabled) || errors.Is(err, ErrCapped) {
+		t.Fatalf("a repeated bucket is transient, got permanent %v", err)
 	}
 	if got := countCalls(calls, "disconnect"); got != 2 {
 		t.Fatalf("disconnect calls = %d, want 2 (one per verify attempt)", got)
@@ -105,7 +112,11 @@ func TestRotateSucceedsOnNewBucket(t *testing.T) {
 	m := newTestManager(srv.URL)
 	m.bucket = "2a09:bac5:5754:2723::"
 
-	if !m.Rotate(context.Background()) {
+	ok, err := m.Rotate(context.Background())
+	if err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	if !ok {
 		t.Fatal("Rotate returned false although the bucket changed")
 	}
 	if m.bucket != "2a09:bac5:5757:101e::" {
@@ -136,7 +147,10 @@ func TestRotateConnectsEvenWhenContextCancelled(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	m.Rotate(ctx) // outcome depends on the canceled probe; the reconnect must still run
+	ok, err := m.Rotate(ctx)
+	if !ok || err != nil {
+		t.Fatalf("Rotate on a cancelled context = (%v, %v), want (true, nil): the detached attempt must complete the reconnect and verify the fresh bucket", ok, err)
+	}
 	if got := countCalls(calls, "connect"); got == 0 {
 		t.Fatal("connect never ran after disconnect — a cancelled client would strand the tunnel disconnected")
 	}
@@ -151,8 +165,12 @@ func TestRotateHonoursCap(t *testing.T) {
 	m.bucket = "2a09:bac5:5754:2723::"
 	m.rotated = []time.Time{time.Now()}
 
-	if m.Rotate(context.Background()) {
+	ok, err := m.Rotate(context.Background())
+	if ok {
 		t.Fatal("Rotate ran past the configured cap")
+	}
+	if !errors.Is(err, ErrCapped) {
+		t.Fatalf("Rotate error = %v, want ErrCapped", err)
 	}
 	if status := m.Status(); status.RotationsLeft != 0 {
 		t.Fatalf("rotations_left = %d, want 0", status.RotationsLeft)
@@ -163,8 +181,12 @@ func TestRotateDisabledByFlag(t *testing.T) {
 	m := newTestManager("http://127.0.0.1:1")
 	m.cfg.RotateOnLimit = false
 
-	if m.Rotate(context.Background()) {
+	ok, err := m.Rotate(context.Background())
+	if ok {
 		t.Fatal("Rotate ran while rotate_on_limit is off")
+	}
+	if !errors.Is(err, ErrDisabled) {
+		t.Fatalf("Rotate error = %v, want ErrDisabled", err)
 	}
 }
 
@@ -174,11 +196,76 @@ func TestRotateReportsDisconnectFailure(t *testing.T) {
 		return nil, errors.New("daemon unreachable")
 	}
 
-	if m.Rotate(context.Background()) {
+	ok, err := m.Rotate(context.Background())
+	if ok {
 		t.Fatal("Rotate succeeded after warp-cli failed")
+	}
+	if err == nil {
+		t.Fatal("Rotate returned a nil error after warp-cli failed")
+	}
+	if errors.Is(err, ErrDisabled) || errors.Is(err, ErrCapped) {
+		t.Fatalf("a warp-cli failure is transient, got permanent %v", err)
 	}
 	if status := m.Status(); status.LastError == "" {
 		t.Fatal("LastError is empty after a failed rotation")
+	}
+}
+
+func TestRotateHungWarpCLITimesOut(t *testing.T) {
+	m := newTestManager("http://127.0.0.1:1")
+	m.commandTimeout = 50 * time.Millisecond
+	// The attempt budget stays far above the command budget so only the
+	// per-command layer can produce the deadline observed below.
+	m.attemptTimeout = 10 * time.Second
+	m.run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
+	start := time.Now()
+	ok, err := m.Rotate(context.Background())
+	elapsed := time.Since(start)
+	if ok {
+		t.Fatal("Rotate succeeded although warp-cli hung until its deadline")
+	}
+	if err == nil {
+		t.Fatal("Rotate returned a nil error after the command deadline")
+	}
+	if errors.Is(err, ErrDisabled) || errors.Is(err, ErrCapped) {
+		t.Fatalf("a hung warp-cli must be a transient error, got permanent %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a hung warp-cli must surface the command deadline, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Rotate took %s; the shortened command timeout should bound it near 50ms", elapsed)
+	}
+	if status := m.Status(); status.LastError == "" {
+		t.Fatal("LastError is empty after a timed-out rotation")
+	}
+}
+
+func TestRotateDisabledReturnsErrDisabled(t *testing.T) {
+	m := newTestManager("http://127.0.0.1:1")
+	m.cfg.Enabled = false
+
+	ok, err := m.Rotate(context.Background())
+	if ok {
+		t.Fatal("Rotate ran while the manager is disabled")
+	}
+	if !errors.Is(err, ErrDisabled) {
+		t.Fatalf("Rotate error = %v, want ErrDisabled", err)
+	}
+
+	m.cfg.Enabled = true
+	m.client = nil
+	ok, err = m.Rotate(context.Background())
+	if ok {
+		t.Fatal("Rotate ran without a valid proxy client")
+	}
+	if !errors.Is(err, ErrDisabled) {
+		t.Fatalf("Rotate error = %v, want ErrDisabled for a nil client", err)
 	}
 }
 
@@ -297,7 +384,11 @@ func TestRotateSkipsSpentBucket(t *testing.T) {
 	}
 	m.MarkSpent("2a09:bac5:5757:101e::")
 
-	if !m.Rotate(context.Background()) {
+	ok, err := m.Rotate(context.Background())
+	if err != nil {
+		t.Fatalf("Rotate: %v", err)
+	}
+	if !ok {
 		t.Fatal("Rotate failed although a fresh bucket followed the spent one")
 	}
 	if m.bucket != "2a09:bac5:5750:25af::" {

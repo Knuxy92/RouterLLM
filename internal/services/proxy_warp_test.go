@@ -2,46 +2,115 @@ package services
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"routerllm/internal/config"
+	"routerllm/internal/model"
 	"routerllm/internal/opencode"
+	"routerllm/internal/provider"
 	"routerllm/internal/warp"
 )
 
 // fakeWarpRotator stands in for the WARP manager so the 429 branch can be
-// exercised without a daemon.
+// exercised without a daemon. failTimes transient failures are consumed
+// before success; blockCh, when set, holds a rotation open until the test
+// closes it (signalled on enteredCh). The rotation counter moves only when
+// a rotation actually proceeds past the block, so a handler keying off
+// RotationCount()==0 sees the pre-rotation bucket for the whole round.
 type fakeWarpRotator struct {
-	rotate  bool
-	rotated int
-	bucket  string
-	seq     int
-	spent   map[string]bool
+	mu           sync.Mutex
+	rotate       bool
+	rotateErr    error
+	failTimes    int
+	transientErr error
+	blockCh      chan struct{}
+	enteredCh    chan struct{}
+	rotations    int
+	bucket       string
+	seq          int
+	spent        map[string]bool
 }
 
-func (f *fakeWarpRotator) Rotate(context.Context) bool {
-	f.rotated++
+func (f *fakeWarpRotator) Rotate(ctx context.Context) (bool, error) {
+	f.mu.Lock()
+	blockCh := f.blockCh
+	enteredCh := f.enteredCh
+	f.mu.Unlock()
+
+	if blockCh != nil {
+		if enteredCh != nil {
+			select {
+			case enteredCh <- struct{}{}:
+			default:
+			}
+		}
+		select {
+		case <-blockCh:
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.rotations++
+	if f.failTimes > 0 {
+		f.failTimes--
+		if f.transientErr != nil {
+			return false, f.transientErr
+		}
+
+		return false, errors.New("warp: transient rotation failure")
+	}
 	if !f.rotate {
-		return false
+		if f.rotateErr != nil {
+			return false, f.rotateErr
+		}
+
+		return false, errors.New("warp: transient rotation failure")
 	}
 	f.seq++
 	f.bucket = fmt.Sprintf("bucket-%d", f.seq)
 
-	return true
+	return true, nil
+}
+
+func (f *fakeWarpRotator) RotationCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.rotations
+}
+
+func (f *fakeWarpRotator) Bucket() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.bucket
 }
 
 func (f *fakeWarpRotator) Status() warp.Snapshot {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	return warp.Snapshot{Enabled: true, Bucket: f.bucket}
 }
 
 func (f *fakeWarpRotator) MarkSpent(bucket string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	if f.spent == nil {
 		f.spent = map[string]bool{}
 	}
@@ -49,7 +118,32 @@ func (f *fakeWarpRotator) MarkSpent(bucket string) {
 }
 
 func (f *fakeWarpRotator) IsSpent(bucket string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	return f.spent[bucket]
+}
+
+// fakeRelayRecycler records the origins the gate asked it to recycle.
+type fakeRelayRecycler struct {
+	mu      sync.Mutex
+	origins []string
+}
+
+func (f *fakeRelayRecycler) Recycle(_ context.Context, baseURL string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.origins = append(f.origins, baseURL)
+
+	return nil
+}
+
+func (f *fakeRelayRecycler) Origins() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return append([]string(nil), f.origins...)
 }
 
 func opencodeLimitBody() string {
@@ -60,7 +154,7 @@ func TestOpencode429RotatesWarpAndRetries(t *testing.T) {
 	attempts := 0
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		attempts++
-		if attempts <= 2 {
+		if attempts <= 1 {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, opencodeLimitBody())
 			return
@@ -86,13 +180,12 @@ func TestOpencode429RotatesWarpAndRetries(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200 after the rotated retry", resp.StatusCode)
 	}
-	// Attempts: real 429, hunt probe 429 on the spent bucket, rotate,
-	// probe 200 on the fresh bucket, real retry 200.
-	if attempts != 4 {
-		t.Fatalf("upstream attempts = %d, want 4 (429, probe, rotate, probe, retry)", attempts)
+	// No probe: the gate rotates once and the real request retries.
+	if attempts != 2 {
+		t.Fatalf("upstream attempts = %d, want 2 (429, rotated retry)", attempts)
 	}
-	if rotator.rotated != 1 {
-		t.Fatalf("rotations = %d, want 1", rotator.rotated)
+	if got := rotator.RotationCount(); got != 1 {
+		t.Fatalf("rotations = %d, want 1", got)
 	}
 }
 
@@ -107,11 +200,12 @@ func TestOpencode429WithoutRotationKeepsOldBehaviour(t *testing.T) {
 
 	proxy := NewProxy(opencodeAnonRegistry(upstream, "anonymous"), upstream.Client(),
 		log.New(io.Discard, "", 0), false, false, false, false, nil, "")
-	rotator := &fakeWarpRotator{rotate: false}
+	rotator := &fakeWarpRotator{rotate: false, rotateErr: warp.ErrDisabled}
 	proxy.SetWarp(rotator)
 
-	// Rotation failure leads into the free-limit wait, which blocks until
-	// the context ends — bound each send so the test does not wait it out.
+	// A permanent rotation failure finishes the gate round exhausted at
+	// once and leads into the free-limit wait, which blocks until the
+	// context ends — bound each send so the test does not wait it out.
 	send := func() error {
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(""))
 		ctx, cancel := context.WithTimeout(req.Context(), 200*time.Millisecond)
@@ -126,47 +220,361 @@ func TestOpencode429WithoutRotationKeepsOldBehaviour(t *testing.T) {
 	if err := send(); err == nil {
 		t.Fatal("ForwardRaw succeeded although the bucket never changed")
 	}
-	if attempts != 2 {
-		t.Fatalf("upstream attempts = %d, want 2 (real hit + hunt probe, then the rotation-failure pause)", attempts)
+	if attempts != 1 {
+		t.Fatalf("upstream attempts = %d, want 1 (real hit only, then the free-limit wait)", attempts)
 	}
-	if rotator.rotated != 1 {
-		t.Fatalf("rotation attempts = %d, want 1", rotator.rotated)
+	if got := rotator.RotationCount(); got != 1 {
+		t.Fatalf("rotation attempts = %d, want 1", got)
 	}
-	// Rotation failure is not cached either: the next send reaches the
+	// The exhausted round is not cached either: the next send reaches the
 	// upstream again (one rotation attempt per send).
 	if err := send(); err == nil {
 		t.Fatal("second ForwardRaw succeeded although the bucket never changed")
 	}
-	if attempts != 4 {
-		t.Fatalf("upstream attempts = %d after two sends, want 4 (no local gate)", attempts)
+	if attempts != 2 {
+		t.Fatalf("upstream attempts = %d after two sends, want 2", attempts)
 	}
-	if rotator.rotated != 2 {
-		t.Fatalf("rotation attempts = %d after two sends, want 2", rotator.rotated)
+	if got := rotator.RotationCount(); got != 2 {
+		t.Fatalf("rotation attempts = %d after two sends, want 2", got)
 	}
 }
 
-func TestShrinkProbeBodyKeepsShapeAndFloorsTokens(t *testing.T) {
-	in := []byte(`{"model":"m","messages":[{"role":"system","content":"harness"},{"role":"user","content":"huge"},{"role":"assistant","content":"hi"}],"tools":[{"type":"function"}],"max_tokens":9000,"stream":true}`)
-	out := shrinkProbeBody(in)
-	var doc map[string]any
-	if err := json.Unmarshal(out, &doc); err != nil {
-		t.Fatalf("probe body unmarshal: %v", err)
+func TestOpencodeGateConcurrent429SingleRotation(t *testing.T) {
+	var attempts atomic.Int64
+
+	var bodiesMu sync.Mutex
+	var bodies []string
+
+	blockCh := make(chan struct{})
+	enteredCh := make(chan struct{}, 1)
+	rotator := &fakeWarpRotator{rotate: true, blockCh: blockCh, enteredCh: enteredCh}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodiesMu.Lock()
+		bodies = append(bodies, string(body))
+		bodiesMu.Unlock()
+
+		attempts.Add(1)
+		if rotator.RotationCount() == 0 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, opencodeLimitBody())
+
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	proxy := NewProxy(opencodeAnonRegistry(upstream, "anonymous"), upstream.Client(),
+		log.New(io.Discard, "", 0), false, false, false, false, nil, "")
+	proxy.SetWarp(rotator)
+
+	const sends = 20
+
+	var wg sync.WaitGroup
+	errs := make([]error, sends)
+	statuses := make([]int, sends)
+	for i := range sends {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			resp, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
+				httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")),
+				anonChatBody())
+			errs[i] = err
+			if resp != nil {
+				statuses[i] = resp.StatusCode
+				resp.Body.Close()
+			}
+		}()
 	}
-	msgs, _ := doc["messages"].([]any)
-	if len(msgs) != 2 {
-		t.Fatalf("probe messages = %d, want system kept + 1 tiny turn", len(msgs))
+
+	// Hold the rotation open until every send has landed its first (429)
+	// attempt on the spent bucket, then let the single leader finish.
+	deadline := time.Now().Add(5 * time.Second)
+	for attempts.Load() < sends {
+		if time.Now().After(deadline) {
+			close(blockCh)
+			wg.Wait()
+			t.Fatalf("upstream attempts = %d, want >= %d before releasing rotation", attempts.Load(), sends)
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
-	if first, _ := msgs[0].(map[string]any); first["role"] != "system" || first["content"] != "harness" {
-		t.Fatalf("probe system message = %v, want the caller's system prompt preserved", msgs[0])
+	close(blockCh)
+	wg.Wait()
+
+	for i := range sends {
+		if errs[i] != nil {
+			t.Fatalf("send %d: %v", i, errs[i])
+		}
+		if statuses[i] != http.StatusOK {
+			t.Fatalf("send %d status = %d, want 200", i, statuses[i])
+		}
 	}
-	if tools, _ := doc["tools"].([]any); len(tools) != 1 {
-		t.Fatalf("probe tools = %d, want the caller's tools preserved", len(tools))
+	if got := rotator.RotationCount(); got != 1 {
+		t.Fatalf("rotations = %d, want 1 for %d concurrent sends", got, sends)
 	}
-	if doc["max_tokens"] != float64(16) {
-		t.Fatalf("probe max_tokens = %v, want gateway floor 16", doc["max_tokens"])
+	if got := attempts.Load(); got != 2*sends {
+		t.Fatalf("upstream attempts = %d, want %d (one 429 + one retry per send, no probes)", got, 2*sends)
 	}
-	if doc["stream"] != false {
-		t.Fatalf("probe stream = %v, want false", doc["stream"])
+	bodiesMu.Lock()
+	defer bodiesMu.Unlock()
+
+	if len(bodies) != 2*sends {
+		t.Fatalf("captured bodies = %d, want %d", len(bodies), 2*sends)
+	}
+	for _, body := range bodies {
+		if !strings.Contains(body, "\"hi\"") {
+			t.Fatalf("upstream body %q does not carry the caller's real request", body)
+		}
+		if strings.Contains(body, "\"max_tokens\":16") {
+			t.Fatalf("upstream body %q carries the deleted probe shrink signature", body)
+		}
+	}
+}
+
+func TestEgressGateLeaderFollowerAndCancelledLeader(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	proxy := NewProxy(opencodeAnonRegistry(upstream, "anonymous"), upstream.Client(),
+		log.New(io.Discard, "", 0), false, false, false, false, nil, "")
+	proxy.SetWarp(&fakeWarpRotator{rotate: true, transientErr: errors.New("warp: transient rotation failure")})
+
+	ctx := context.Background()
+	snap := proxy.egressGate.snapshotEpoch()
+
+	outcome, _, leader := proxy.egressGate.enter(ctx, snap)
+	if !leader {
+		t.Fatalf("first enter on the current epoch: leader = false, want true")
+	}
+	proxy.egressGate.finishLeader(huntFresh, 1)
+
+	outcome, _, leader = proxy.egressGate.enter(ctx, snap)
+	if leader {
+		t.Fatalf("enter on a stale epoch: leader = true, want false (the finished round is reused)")
+	}
+	if outcome != huntFresh {
+		t.Fatalf("stale enter outcome = %v, want huntFresh", outcome)
+	}
+
+	// A leader whose context is already done still releases the gate, and
+	// its cancelled outcome maps to fresh for sends still on the old epoch.
+	snap = proxy.egressGate.snapshotEpoch()
+
+	outcome, _, leader = proxy.egressGate.enter(ctx, snap)
+	if !leader {
+		t.Fatalf("enter after a finished round: leader = false, want true")
+	}
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	outcome, rotations := proxy.leadEgressHunt(cancelledCtx)
+	if outcome != huntCancelled {
+		t.Fatalf("cancelled lead outcome = %v, want huntCancelled", outcome)
+	}
+	if rotations != 0 {
+		t.Fatalf("cancelled lead rotations = %d, want 0", rotations)
+	}
+	if got := proxy.egressGate.snapshotEpoch(); got <= snap {
+		t.Fatalf("epoch after cancelled lead = %d, want > %d (gate released)", got, snap)
+	}
+
+	outcome, _, leader = proxy.egressGate.enter(ctx, snap)
+	if leader {
+		t.Fatalf("enter on the cancelled leader's epoch: leader = true, want false")
+	}
+	if outcome != huntFresh {
+		t.Fatalf("outcome after cancelled round = %v, want huntFresh (cancelled maps to fresh)", outcome)
+	}
+}
+
+func TestOpencodeGateRotateFailsTwiceThenSucceeds(t *testing.T) {
+	var attempts atomic.Int64
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) <= 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, opencodeLimitBody())
+
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	proxy := NewProxy(opencodeAnonRegistry(upstream, "anonymous"), upstream.Client(),
+		log.New(io.Discard, "", 0), false, false, false, false, nil, "")
+	rotator := &fakeWarpRotator{rotate: true, failTimes: 2, transientErr: errors.New("warp: transient rotation failure")}
+	proxy.SetWarp(rotator)
+	proxy.egressRetryDelay = 5 * time.Millisecond
+
+	resp, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
+		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")),
+		anonChatBody())
+	if err != nil {
+		t.Fatalf("ForwardRaw: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 after the leader's third rotation attempt", resp.StatusCode)
+	}
+	if got := rotator.RotationCount(); got != 3 {
+		t.Fatalf("rotation attempts = %d, want 3 (two transient failures, then success)", got)
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("upstream attempts = %d, want 2 (429, rotated retry)", got)
+	}
+}
+
+func TestOpencodeNonFreeLimit429SkipsGate(t *testing.T) {
+	var attempts atomic.Int64
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"type":"RateLimitError","message":"slow down"}}`)
+	}))
+	defer upstream.Close()
+
+	proxy := NewProxy(opencodeAnonRegistry(upstream, "anonymous"), upstream.Client(),
+		log.New(io.Discard, "", 0), false, false, false, false, nil, "")
+	rotator := &fakeWarpRotator{rotate: true}
+	proxy.SetWarp(rotator)
+
+	resp, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
+		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")),
+		anonChatBody())
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if err == nil {
+		t.Fatal("ForwardRaw succeeded on a persistent non-free-limit 429")
+	}
+	if got := rotator.RotationCount(); got != 0 {
+		t.Fatalf("rotations = %d, want 0 (only FreeUsageLimitError enters the gate)", got)
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("upstream attempts = %d, want 1", got)
+	}
+}
+
+func TestOpencodeBoltSecondGateRoundFallsBackToPool(t *testing.T) {
+	var anonHits atomic.Int64
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/auth/device/token") {
+			opencodeTokenExchange(w, r)
+
+			return
+		}
+		if r.Header.Get("Authorization") == "Bearer "+opencodeAnonKey {
+			anonHits.Add(1)
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, opencodeLimitBody())
+
+			return
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer oc_access_token" {
+			t.Errorf("login attempt Authorization = %q, want Bearer oc_access_token", got)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	proxy := newOpencodeAnonProxy(t, upstream, opencodeAnonRegistry(upstream, "bolt", "oc_refresh_token"))
+	rotator := &fakeWarpRotator{rotate: true}
+	proxy.SetWarp(rotator)
+
+	resp, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
+		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")),
+		anonChatBody())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 via the login pool", resp.StatusCode)
+	}
+	if got := rotator.RotationCount(); got != 1 {
+		t.Fatalf("rotations = %d, want 1 (one gate round, no second rotation)", got)
+	}
+	if got := anonHits.Load(); got != 2 {
+		t.Fatalf("anonymous hits = %d, want 2 (first + post-gate retry, then pool)", got)
+	}
+}
+
+func TestOpencodeGateRecyclesAllOrigins(t *testing.T) {
+	var attempts atomic.Int64
+
+	upOne := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) <= 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, opencodeLimitBody())
+
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upOne.Close()
+
+	upTwo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	defer upTwo.Close()
+
+	registry := provider.NewRegistry([]config.ProviderConfig{
+		{Name: "oc-one", BaseURL: upOne.URL, Style: "opencode", OpencodeAuth: "anonymous"},
+		{Name: "oc-two", BaseURL: upTwo.URL, Style: "opencode", OpencodeAuth: "anonymous"},
+	}, []model.Rule{
+		{ModelID: "m1", Routes: []model.Spec{{Provider: "oc-one", Model: "up-model"}}},
+		{ModelID: "m2", Routes: []model.Spec{{Provider: "oc-two", Model: "up-model"}}},
+	}, time.Minute)
+
+	proxy := NewProxy(registry, upOne.Client(), log.New(io.Discard, "", 0), false, false, false, false, nil, "")
+	proxy.SetWarp(&fakeWarpRotator{rotate: true})
+	recycler := &fakeRelayRecycler{}
+	proxy.SetRelayRecycler(recycler)
+
+	resp, _, _, err := proxy.ForwardRaw("/v1/chat/completions",
+		httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader("")),
+		map[string]any{
+			"model":    "m1",
+			"messages": []any{map[string]any{"role": "user", "content": "hi"}},
+		})
+	if err != nil {
+		t.Fatalf("ForwardRaw: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 after the rotated retry", resp.StatusCode)
+	}
+
+	recorded := recycler.Origins()
+	for _, want := range []string{upOne.URL, upTwo.URL} {
+		found := false
+		for _, got := range recorded {
+			if got == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("recycled origins = %v, want both %q and %q", recorded, upOne.URL, upTwo.URL)
+		}
 	}
 }
 

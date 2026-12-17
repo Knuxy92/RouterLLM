@@ -619,7 +619,10 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 	pv.RecordRequest()
 	var lastStatus int
 	var lastErrBody []byte
-	// Egress hunting lives in the opencode 429 branch (proxy_opencode_hunt.go).
+	// boltGateRoundsUsed counts this request's anonymous gate rounds: a
+	// bolt attempt with a live login pool gets one, then falls to the pool.
+	boltGateRoundsUsed := 0
+	// The egress gate lives in the opencode 429 branch (proxy_opencode_hunt.go).
 
 	// One user send keeps one OpenCode session across every key attempt and
 	// retry — the native CLI never rotates the session mid-conversation.
@@ -740,6 +743,16 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 				reqE.Headers = audit.RedactHeaders(req.Header)
 				_, _ = reqE.Write(call.body)
 				audit.FromContext(r.Context()).Emit(reqE)
+			}
+
+			// Snapshot the gate epoch and egress bucket before sending so a
+			// 429 is judged against the bucket it actually left on, even
+			// when its response arrives after another send rotated.
+			var epochAtSend uint64
+			var bucketAtSend string
+			if pv.Style == "opencode" {
+				epochAtSend = p.egressGate.snapshotEpoch()
+				bucketAtSend = p.warpBucket()
 			}
 
 			callStart := time.Now()
@@ -870,33 +883,45 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 			if pv.Style == "opencode" && r2.StatusCode == http.StatusTooManyRequests {
 				eb := ReadErrorBody(r2.Body)
 				r2.Body.Close()
+				isFreeLimit := bytes.Contains(eb, []byte("FreeUsageLimitError"))
 				// A spent free-tier bucket is per egress network, not per
 				// account: reconnecting WARP moves the whole leg onto a fresh
-				// bucket, so the same key can retry immediately. Hunt for an
-				// open bucket instead of retrying the real prompt blind: the
-				// hunt (single-flight across sends) marks spent buckets,
-				// rotates, recycles the relay child, and screens each new
-				// bucket with a tiny probe through the relay — unlimited
-				// rotations until a probe passes or the client disconnects.
-				// The hunt is not a transient retry — the retry counter
-				// stays where it was so the normal backoff budget is
-				// untouched. A bolt anonymous attempt with a live pool keeps
-				// a single hunted rotation before falling through to it.
-				if rotator := p.warpRotatorInstance(); rotator != nil {
-					maxRotations := -1
-					if key == opencodeAnonKey && pv.Keys.AliveCount() > 0 {
-						maxRotations = 1
-					}
-					outcome, rotations := p.huntOpenEgress(r.Context(), pv, key, call, opencodeSessionID, clientIdentity, rotator.Status().Bucket, maxRotations)
-					if outcome == huntCancelled {
-						lastStatus = r2.StatusCode
-						lastErrBody = eb
-						return nil, lastStatus, lastErrBody, true
-					}
-					if outcome == huntFresh {
-						p.log.Printf("opencode 429 via %s — fresh warp egress %s after %d rotation(s) (probe ok), retrying", pv.Name, p.warpBucket(), rotations)
-						retry--
-						continue
+				// bucket, so the same key can retry immediately. The egress
+				// gate single-flights that rotation across sends: the send
+				// that left on the spent bucket leads, the rest wait for
+				// its round, and every send then retries its own real
+				// request — no probe body ever goes upstream. Waiting is
+				// not a transient retry, so the retry counter stays where
+				// it was and the normal backoff budget is untouched. A
+				// bolt anonymous attempt with a live pool gets one gate
+				// round per request, then falls through to that pool.
+				if isFreeLimit {
+					if rotator := p.warpRotatorInstance(); rotator != nil {
+						boltWithPool := key == opencodeAnonKey && pv.Keys.AliveCount() > 0
+						if !boltWithPool || boltGateRoundsUsed == 0 {
+							if bucketAtSend != "" {
+								p.markWarpSpent(bucketAtSend)
+							}
+							outcome, rotations, leader := p.egressGate.enter(r.Context(), epochAtSend)
+							if leader {
+								outcome, rotations = p.leadEgressHunt(r.Context())
+							}
+							if outcome == huntCancelled {
+								lastStatus = r2.StatusCode
+								lastErrBody = eb
+
+								return nil, lastStatus, lastErrBody, true
+							}
+							if key == opencodeAnonKey {
+								boltGateRoundsUsed++
+							}
+							if outcome == huntFresh {
+								p.log.Printf("opencode 429 via %s — fresh warp egress %s after %d rotation(s), retrying", pv.Name, p.warpBucket(), rotations)
+								retry--
+								continue
+							}
+							// Exhausted: keep the pre-gate fallbacks below.
+						}
 					}
 				}
 				if key == opencodeAnonKey && pv.Keys.AliveCount() > 0 {
@@ -907,7 +932,7 @@ func (p *Proxy) tryKeys(pv *provider.Provider, call upstreamCall, r *http.Reques
 					lastErrBody = eb
 					break
 				}
-				if bytes.Contains(eb, []byte("FreeUsageLimitError")) {
+				if isFreeLimit {
 					wait := openCodeRetryWait(r2.Header)
 					if key == opencodeAnonKey {
 						p.logResp(fmt.Sprintf("opencode anonymous usage-limited via %s", pv.Name), r2, eb)

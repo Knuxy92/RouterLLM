@@ -86,16 +86,110 @@ type Proxy struct {
 	// relayRecycler recycles the TLS relay child after an egress rotation
 	// so warm connections do not survive onto the new bucket.
 	relayRecycler relayRecycler
-	// egressHuntMu single-flights open-egress hunts: one send at a time
-	// rotates/probes for a fresh bucket while concurrent sends wait instead
-	// of flipping the shared tunnel under each other's retries.
-	egressHuntMu sync.Mutex
+	// egressGate single-flights egress rotation: one leader rotates while
+	// concurrent sends that landed on the spent bucket wait for the gate
+	// to open instead of flipping the shared tunnel under each other.
+	egressGate egressGate
+	// egressRetryDelay is how long the gate leader pauses between failed
+	// rotation attempts; zero means the 1s default. Tests shorten it.
+	egressRetryDelay time.Duration
+}
+
+// egressGate is the Waiting_Rotate gate shared by every opencode send on
+// this Proxy: exactly one leader rotates the egress while followers that
+// sent on the same (now spent) epoch wait for the round to finish and then
+// reuse its outcome instead of rotating again. A send snapshots the epoch
+// before it goes out, so a 429 that arrives after a rotation already
+// finished is recognised as stale and never triggers a second rotation.
+type egressGate struct {
+	mu            sync.Mutex
+	waitingRotate bool
+	epoch         uint64
+	done          chan struct{}
+	lastOutcome   huntOutcome
+	lastRotations int
+}
+
+func (g *egressGate) ensureDoneLocked() {
+	if g.done == nil {
+		g.done = make(chan struct{})
+	}
+}
+
+func (g *egressGate) snapshotEpoch() uint64 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	return g.epoch
+}
+
+// enter decides this send's role in the gate round for the epoch it sent
+// on. A stale epoch returns the finished round's outcome at once (a
+// cancelled round maps to fresh so the caller retries its real request on
+// the new bucket); the current epoch with nobody rotating makes this send
+// the leader; otherwise it waits for the round to finish or its own
+// context to end, then loops to re-read the gate.
+func (g *egressGate) enter(ctx context.Context, sentEpoch uint64) (outcome huntOutcome, rotations int, leader bool) {
+	for {
+		g.mu.Lock()
+		g.ensureDoneLocked()
+		if g.epoch != sentEpoch {
+			o := g.lastOutcome
+			if o == huntCancelled {
+				o = huntFresh
+			}
+			g.mu.Unlock()
+
+			return o, g.lastRotations, false
+		}
+		if !g.waitingRotate {
+			g.waitingRotate = true
+			g.mu.Unlock()
+
+			return huntFresh, 0, true
+		}
+		ch := g.done
+		g.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			return huntCancelled, 0, false
+		case <-ch:
+		}
+	}
+}
+
+// finishLeader closes out a rotation round: it records the outcome, bumps
+// the epoch so late 429s from the spent bucket read as stale, installs the
+// channel the next round's followers will wait on, and wakes this round's
+// followers. The leader runs it from a defer so no outcome — success,
+// permanent failure, cancellation, even a panic — can leave the gate shut.
+func (g *egressGate) finishLeader(outcome huntOutcome, rotations int) {
+	g.mu.Lock()
+	g.ensureDoneLocked()
+	old := g.done
+	g.done = make(chan struct{})
+	g.epoch++
+	g.lastOutcome = outcome
+	g.lastRotations = rotations
+	g.waitingRotate = false
+	g.mu.Unlock()
+
+	close(old)
+}
+
+func (p *Proxy) effectiveEgressRetryDelay() time.Duration {
+	if p.egressRetryDelay > 0 {
+		return p.egressRetryDelay
+	}
+
+	return time.Second
 }
 
 // warpRotator is the slice of the warp manager the proxy needs. Keeping it an
 // interface lets the 429 branch be tested without a WARP daemon.
 type warpRotator interface {
-	Rotate(ctx context.Context) bool
+	Rotate(ctx context.Context) (bool, error)
 	Status() warp.Snapshot
 	MarkSpent(bucket string)
 	IsSpent(bucket string) bool
@@ -115,16 +209,16 @@ func (p *Proxy) SetWarp(r warpRotator) {
 	p.warpMu.Unlock()
 }
 
-// rotateWarp asks the configured rotator for a new egress bucket. It reports
-// false when no rotator is installed or the rotation did not produce a
-// verified new bucket.
-func (p *Proxy) rotateWarp(ctx context.Context) bool {
+// rotateWarp asks the configured rotator for a new egress bucket. With no
+// rotator installed it reports warp.ErrDisabled, the permanent failure the
+// gate leader treats as exhausted.
+func (p *Proxy) rotateWarp(ctx context.Context) (bool, error) {
 	p.warpMu.Lock()
 	r := p.warpRotator
 	p.warpMu.Unlock()
 
 	if r == nil {
-		return false
+		return false, warp.ErrDisabled
 	}
 
 	return r.Rotate(ctx)
@@ -147,7 +241,7 @@ func (p *Proxy) WarpStatus() *warp.Snapshot {
 }
 
 // SetRelayRecycler installs the relay child recycler used after an egress
-// rotation. Passing nil disables recycling (hunts still probe and retry).
+// rotation. Passing nil disables recycling (the gate still retries).
 func (p *Proxy) SetRelayRecycler(r relayRecycler) {
 	p.relayMu.Lock()
 	p.relayRecycler = r
@@ -195,6 +289,7 @@ func NewProxy(reg *provider.Registry, client *http.Client, log *log.Logger, debu
 	p.telemetry.Store(telemetry.NewMemStore())
 	p.registry.Store(reg)
 	p.systemPrompt.Store(&systemPrompt)
+	p.egressGate.done = make(chan struct{})
 
 	return p
 }
