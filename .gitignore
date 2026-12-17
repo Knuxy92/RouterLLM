@@ -46,6 +46,9 @@ admin-tls.key
 # Project memory
 memory-bank/
 
+# Local planning notes (not committed)
+.Plan/
+
 # ZCode session metadata
 .zcode/
 .zcodeignore
